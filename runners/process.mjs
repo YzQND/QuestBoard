@@ -1,0 +1,65 @@
+import { spawn } from 'node:child_process';
+import { isAbsolute } from 'node:path';
+
+// One trusted executable, never a shell or a command from the ticket. Do not
+// pass board credentials, another provider's login or nested-session markers.
+export function spawnLines({ command, args, cwd, onLine, onExit, env = {}, claude = false }) {
+  if (!isAbsolute(command) || /\.(cmd|bat|ps1)$/i.test(command)) throw new Error('Invalid agent executable');
+  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !/^(?:QUESTBOARD_|CODEX_|OPENAI_|CLAUDECODE$|CLAUDE_CODE_(?:SESSION|ENTRYPOINT)|NODE_OPTIONS$|GIT_)/i.test(name)
+    && (claude || !/^(?:ANTHROPIC_|CLAUDE_)/i.test(name))));
+  const child = spawn(command, args, { cwd, env: { ...base, ...env }, windowsHide: true,
+    shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
+  let partial = '', invalid = false, closing, exited = false;
+  const done = Promise.withResolvers();
+  function abort() {
+    invalid = true;
+    if (!exited) child.kill();
+  }
+  function line(value) {
+    if (value.length > 16 * 1024 * 1024) return abort();
+    if (value.trim()) onLine(JSON.parse(value));
+  }
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', data => {
+    if (invalid || closing) return;
+    try {
+      const lines = (partial + data).split('\n');
+      partial = lines.pop();
+      if (partial.length > 16 * 1024 * 1024) return abort();
+      for (const value of lines) line(value);
+    } catch { abort(); }
+  });
+  child.on('error', () => { invalid = true; });
+  child.stdin.on('error', abort);
+  child.stdout.on('error', abort);
+  child.once('exit', () => { exited = true; });
+  child.once('close', (code, signal) => {
+    exited = true;
+    if (!invalid && !closing) {
+      try { line(partial); } catch { invalid = true; }
+    }
+    done.resolve();
+    onExit(invalid ? null : code, signal);
+  });
+  function writable() {
+    if (invalid || closing || exited || !child.stdin.writable || child.stdin.writableLength > 16 * 1024 * 1024)
+      throw new Error('Agent transport closed');
+  }
+  async function shutdown() {
+    child.stdin.end();
+    if (!exited) child.kill();
+    const force = setTimeout(() => { if (!exited) child.kill('SIGKILL'); }, 1500);
+    let timer;
+    try {
+      await Promise.race([done.promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Agent shutdown timed out')), 10000);
+      })]);
+    } finally { clearTimeout(force); clearTimeout(timer); }
+  }
+  return {
+    send(message) { writable(); child.stdin.write(JSON.stringify(message) + '\n'); },
+    end(prompt) { writable(); child.stdin.end(prompt); },
+    close() { return closing ??= shutdown(); },
+  };
+}

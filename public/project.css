@@ -1,0 +1,123 @@
+#language {
+  gap: 5px;
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+#project { flex-shrink: 1; }
+#profile { flex: 0 0 auto; max-width: 16vw; }
+.top .brand { flex: 0 0 auto; }
+.top .spacer { min-width: 0; }
+.project-dialog { width: min(610px, 95vw); color: var(--ink); }
+.project-dialog .content { padding-top: 18px; }
+.project-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  background: #f0f1f7;
+  border-radius: 11px;
+}
+.project-modes button {
+  height: 40px;
+  border: 1px solid transparent;
+  color: var(--sub);
+  border-radius: 8px;
+  font-weight: 600;
+}
+.project-modes button[aria-pressed="true"] {
+  background: white;
+  color: #5547d1;
+  border-color: #e0def5;
+  box-shadow: 0 1px 3px #26244b10;
+}
+.project-modes button:hover { color: var(--brand); }
+.setup-note, .setup-ticket {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--sub);
+  margin: 15px 1px 19px;
+  line-height: 1.65;
+}
+.setup-note svg { color: var(--brand); margin-top: 1px; }
+.setup-ticket { align-items: center; margin: 0 0 10px; color: var(--ink); font-size: 16px; }
+.setup-ticket svg { color: #189566; }
+.setup-ticket .num { margin-left: auto; }
+.project-dialog .project-path label { margin: 0 0 6px; }
+.project-path > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#project-cwd {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #d7dbea;
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 14px;
+}
+#project-cwd:focus { border-color: #968cf1; }
+#choose-folder { height: 41px; color: var(--brand); }
+.project-path > small { display: block; color: var(--sub); margin: 6px 0 14px; }
+.project-dialog .actions {
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  margin-top: 19px;
+}
+#blank-project { color: var(--sub); font-size: 13px; }
+#blank-project:hover { color: var(--brand); }
+#setup-prompt { background: #f8f9fc; min-height: 180px; line-height: 1.7; font-size: 13px; }
+html:lang(en) .row { grid-template-columns: minmax(245px, 1fr) 105px 76px 130px 130px 118px; min-width: 935px; }
+html:lang(en) .filters label { grid-template-columns: 78px minmax(0, 1fr); }
+html:lang(en) .footer .spacer { min-width: 0; }
+html:lang(en) .footer button { font-size: 13px; padding-inline: 9px; }
+html:lang(en) .lanehead { gap: 7px; }
+html:lang(en) .meta { flex-wrap: wrap; }
+html:lang(en) #toast { width: max-content; max-width: 90vw; }
+@media (max-width: 1300px) {
+  .top { gap: 11px; }
+}
+@media (max-width: 900px) {
+  .top .control span { display: none; }
+  #profile { max-width: 44px; }
+  .top .spacer { flex: 1 1 0; }
+}
+@media (max-width: 720px) {
+  .top { gap: 6px; }
+  .top .control { padding-inline: 7px; }
+  #language { padding-inline: 4px; }
+  #language svg { display: none; }
+  #project { gap: 4px; }
+  #project b { max-width: 32vw; }
+  .project-dialog .content { padding: 14px 16px 17px; }
+  .project-dialog .actions { gap: 7px; }
+  .project-dialog .actions button { font-size: 13px; padding-inline: 10px; }
+  .project-dialog #blank-project { padding: 0; }
+  .project-modes button { font-size: 13px; gap: 5px; }
+  html:lang(en) .scope { flex-wrap: wrap; }
+  html:lang(en) #scope { max-width: 100%; }
+  html:lang(en) .toolbar .flat, html:lang(en) .switch button { padding-inline: 6px; }
+}
+@media (max-width: 480px) {
+  html:lang(en) .project-dialog #blank-project { margin-right: auto; }
+  html:lang(en) .project-dialog .actions .spacer { display: none; }
+  html:lang(en) .project-dialog .actions button { font-size: 12px; padding-inline: 8px; }
+  html:lang(en) .toolbar .flat, html:lang(en) .switch button { gap: 3px; font-size: 12px; }
+  html:lang(en) .toolbar .flat > svg:first-child { display: none; }
+  html:lang(en) .fields { flex-wrap: wrap; gap: 0; }
+  html:lang(en) .fields label { flex-basis: 100%; }
+  html:lang(en) #project-brief .fields { gap: 10px; flex-wrap: nowrap; }
+  .setup-note { margin-block: 12px; }
+  #choose-folder { font-size: 13px; padding: 0 9px; }
+  #project-cwd { padding-inline: 8px; font-size: 13px; }
+}
+@media (max-width: 375px) {
+  .project-modes svg, #choose-folder svg { display: none; }
+  .top { gap: 4px; }
+  .project-dialog .actions button { max-width: 100%; }
+  html:lang(en) .toolbar #sortname { max-width: 74px; overflow: hidden; text-overflow: ellipsis; }
+}

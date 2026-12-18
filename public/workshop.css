@@ -1,0 +1,97 @@
+/* Project versions share the control center typography, cards and status colors. */
+.wb-intro { color: #514491; background: var(--tint); border-radius: 10px; font-size: 13px; padding: 13px 18px; margin-bottom: 14px; line-height: 1.8 }
+.wb-intro b { margin-right: 14px }
+#wb-badge { background: #fff4da; color: #86500b; border-radius: 8px; padding: 7px 10px; display: flex; align-items: center; gap: 5px; font-size: 13px }
+@media (max-width: 1000px) { #wb-badge span { display: none } }
+@media (max-width: 500px) { #wb-badge { font-size: 11px; gap: 3px; padding-inline: 5px } }
+.wb-nav, .wb-nav nav, .wb-tab, .wb-bar, .wb-entry, .wb-copy, .wb-refs,
+.wb-proof b, .wb-link, .wb-actions, .wb-empty {
+  display: flex; align-items: center; gap: 10px;
+}
+.wb-nav { margin: 20px 0 14px; justify-content: space-between; flex-wrap: wrap }
+.wb-nav nav { background: #e9ebf4; padding: 4px; border-radius: 11px; gap: 2px }
+.wb-tab { height: 35px; color: var(--sub); font-size: 14px; padding-inline: 14px; gap: 7px; border-radius: 8px }
+.wb-tab[aria-pressed=true] { color: var(--brand); font-weight: 600; background: #fff; box-shadow: 0 1px 4px #18194d18 }
+.wb-tab em { font-style: normal; padding: 0 6px; font-size: 12px; background: #fff1cf; color: #8a5802; border-radius: 7px }
+.wb-bar { flex-wrap: wrap; color: var(--sub); font-size: 13px }
+.wb-bar time { margin-left: auto }
+.wb-bar > b { font-size: 15px; color: var(--ink) }
+.wb-bar > .link { white-space: normal; min-width: 0; overflow-wrap: anywhere }
+.wb-grid { display: grid; grid-template-columns: minmax(295px, 31%) minmax(0, 1fr); gap: 18px; align-items: start }
+.wb-grid.wb-wide { grid-template-columns: minmax(0, 1fr) minmax(260px, 31%) }
+.wb-grid .ac-card { min-width: 0 }
+.wb-list, .wb-scroll { overflow: auto; scrollbar-width: thin; max-height: 52vh; overscroll-behavior: contain }
+.wb-list { max-height: max(448px, calc(100dvh - 376px)); padding: 6px 11px 14px }
+.wb-list .ac-job time { margin-left: auto; font-size: 12px; color: var(--sub) }
+.wb-list .ac-job span:last-child { word-break: break-word }
+.wb-detail { padding: 22px 24px }
+.wb-detail h2 { margin: 12px 0 16px }
+.wb-detail h3 { margin: 20px 0 6px; font-size: 14px }
+.wb-refs { padding: 14px 18px; justify-content: space-between; background: var(--surface); border-radius: var(--radius); color: var(--sub); font-size: 13px }
+.wb-refs > div { flex: 1; min-width: 0 }
+.wb-refs b { display: block; color: var(--ink); margin-top: 5px }
+.wb-refs b code { font-size: 14px }
+.wb-refs svg { margin-right: 3%; color: var(--quiet) }
+.wb-refs > div:last-child b { color: var(--brand) }
+.wb-actions { flex-wrap: wrap; gap: 8px; margin: 17px 0 9px }
+.wb-copy { justify-content: space-between; gap: 8px; color: var(--sub) }
+.wb-copy button { flex-shrink: 0 }
+.wb-proof, .wb-check { margin-top: 15px; padding: 15px 18px; border-radius: 10px; line-height: 1.65; font-size: 13px }
+.wb-proof { background: #edf9f6; color: #206d5d }
+.wb-note { margin: 5px 0 0; white-space: pre-wrap; overflow-wrap: anywhere }
+.wb-check { background: var(--tint); color: #5142c1 }
+.wb-check small { color: #584e8a }
+.wb-hint { font-size: 13px; line-height: 1.7; margin: 12px 0; color: var(--sub) }
+.wb-list .wb-hint { margin: 4px 10px 20px }
+.wb-entry { min-height: 41px; width: 100%; padding: 9px 0; border-bottom: 1px solid #eff0f6; font-size: 13px }
+.wb-entry:last-child { border: 0 }
+.wb-entry input { appearance: auto; width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--brand); cursor: pointer }
+.wb-bulk { margin-top: 10px; flex-wrap: wrap; color: var(--sub); border-bottom-color: var(--line) }
+.wb-bulk label { display: flex; align-items: center; gap: 10px; font-weight: 600; color: var(--ink); cursor: pointer }
+.wb-entry input:disabled, .wb-bulk label:has(:disabled) { cursor: default; color: var(--quiet) }
+.wb-entry small { margin-left: auto; flex-shrink: 0; white-space: nowrap }
+.wb-entry > svg, .wb-entry button > svg { flex-shrink: 0; color: var(--quiet) }
+.wb-entry > code { color: var(--brand); flex-shrink: 0 }
+.wb-flag { font-size: 12px; color: var(--sub); flex-shrink: 0 }
+.wb-link { min-width: 0; min-height: 28px; text-align: left; white-space: normal; overflow-wrap: anywhere; justify-content: flex-start }
+.wb-link:hover:not(:disabled) { color: var(--brand) }
+.wb-link:disabled { opacity: .68 }
+.wb-pages { justify-content: flex-end; margin-top: 12px }
+.wb-empty { flex-direction: column; text-align: center; justify-content: center; padding: 54px 32px; color: var(--sub); font-size: 13px; line-height: 1.7 }
+.wb-empty svg { color: var(--brand) }
+.wb-empty b { color: var(--ink); font-size: 16px }
+dialog.wb-dialog { width: min(95vw, 920px) }
+.wb-name { padding: 8px 10px; color: var(--sub); background: var(--surface); border-radius: 7px; font-size: 13px; margin: 7px 0 12px; overflow-wrap: anywhere }
+#workbench code, .wb-name, .wb-dialog .wb-code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px }
+.wb-dialog .wb-code { line-height: 1.6; tab-size: 4; min-height: 160px; max-height: 58dvh; overflow: auto; padding: 12px; border-radius: 8px; background: var(--surface) }
+.wb-dialog textarea.wb-code { height: 50dvh }
+.wb-code .add { color: #08664e; background: #e0f8ed }
+.wb-code .del { color: #ac2944; background: #ffe6eb }
+.wb-code .at { color: var(--brand) }
+@media (max-width: 800px) {
+  .wb-nav { margin: 14px 0 }
+  .wb-nav nav { width: 100% }
+  .wb-tab { flex: 1; gap: 5px; justify-content: center; font-size: 13px; padding-inline: 4px }
+  .wb-grid, .wb-grid.wb-wide { grid-template-columns: minmax(0, 1fr); gap: 12px }
+  .wb-list { max-height: 250px }
+  .wb-detail { padding: 16px }
+  .wb-refs { padding: 12px; gap: 6px }
+  .wb-refs > svg { display: none }
+  .wb-refs b code { font-size: 12px }
+  .wb-entry { gap: 6px }
+}
+@media (max-width: 490px) {
+  .wb-tab > svg { display: none }
+  html:lang(en) .wb-tab { height: auto; min-height: 38px; min-width: 0; white-space: normal; font-size: 12px }
+  html:lang(en) .wb-tab em { flex-shrink: 0; padding-inline: 3px }
+  html:lang(en) .wb-detail .wb-bar .primary { margin-left: auto }
+  html:lang(en) .wb-actions button { white-space: normal; min-height: 36px; height: auto }
+  .wb-refs { display: grid }
+  .wb-refs > div { display: flex; align-items: center; justify-content: space-between; gap: 6px }
+  .wb-refs b { margin: 0 }
+  .wb-entry small { white-space: normal; max-width: 28% }
+  .wb-bulk small { flex-basis: 100%; max-width: none; padding-left: 30px }
+  .wb-nav > .wb-bar { width: 100% }
+  .wb-nav .flat { margin-left: auto }
+  .wb-actions button { font-size: 13px; padding-inline: 10px }
+}

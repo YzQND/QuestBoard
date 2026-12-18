@@ -1,0 +1,646 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
+import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { join } from 'node:path';
+import { Store } from '../store.mjs';
+import { Center } from './center.mjs';
+import { repo } from './fixture.mjs';
+import { key } from './resources.mjs';
+
+const review = (...files) => ({ status: 'review', files, result: '已实现', verification: '单项通过' });
+const claim = (paths, ue = false) => ({ status: 'resources', paths, ue, exclusive: false, reason: '需要进入开发阶段' });
+const actor = '制作人';
+
+async function setup(t, { automatic = false } = {}) {
+  let cleanup;
+  const r = repo({ after: fn => { cleanup = fn; } });
+  const { cwd, dir } = r;
+  const path = join(dir, 'queue.sqlite');
+  let store = new Store(path);
+  const project = store.createProject({ name: '隔离测试' }).id;
+  const turns = new Map();
+  let counter = 0;
+  const provider = {
+    name: 'Offline', resume: true, phases: true,
+    async create({ cwd: base, tools }) {
+      const result = Promise.withResolvers();
+      function open({ cwd, id = 'thread-' + (++counter), readOnly }) {
+        assert.equal(base, cwd);
+        assert.notEqual(cwd, r.cwd);
+        return { id, async run(prompt) {
+          assert.match(prompt, /QuestBoardForAgent\.md/);
+          assert.doesNotMatch(prompt, /grant\.workspace|独立 Git 工作区|questboard_source|等待期间资产已更新/);
+          const { ticket, grant } = JSON.parse((await tools.find(tool => tool.name === 'questboard_read').call({})).text);
+          assert.equal(grant.workspace.path, cwd);
+          assert.equal(readOnly, grant.readOnly);
+          const source = tools.find(tool => tool.name === 'questboard_source');
+          turns.set(ticket, { cwd, id, grant, source, send(answer) {
+            turns.delete(ticket);
+            result.resolve({ status: 'completed', answer: JSON.stringify(answer) });
+          } });
+          return result.promise;
+        } };
+      }
+      return { open, resume: open, async close() {} };
+    },
+  };
+  const validators = new Map();
+  // Keep explicit manual checkpoints for the tests that exercise operator controls.
+  if (!automatic) validators.set(key(cwd), { auto: false, program: process.execPath, args: ['-e', 'process.exit(0)'] });
+  const makeCenter = () => new Center(store, new Map([['demo', provider]]), validators);
+  let center = makeCenter();
+  center.start();
+  const restart = async () => {
+    await center.close();
+    store.close();
+    store = new Store(path);
+    center = makeCenter();
+    center.start();
+  };
+  t.after(async () => { await center.close(); store.close(); cleanup(); });
+  const call = (action, payload = {}) => center.command('/api/center/' + action, { project, cwd, ...payload });
+  const save = { provider: 'demo', mode: 'hybrid', isolated: true, gitCommit: true, network: false };
+  await call('settings', save);
+  assert.equal(center.snapshot(project).settings.isolated, true);
+  const create = title => store.create({ project, title, description: title + '的原始描述', acceptance: '保留已有行为' }).id;
+  const dispatch = (ticket, options = {}) => call('dispatch', { ticket, revision: store.get(ticket).revision,
+    kind: 'once', dynamic: true, ...options });
+  const list = () => call('work/list');
+  const item = async ticket => (await list()).items.find(v => v.ticket === ticket && !['merged','abandoned'].includes(v.state));
+  const wait = async (ticket, state) => {
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
+      if (!state && turns.has(ticket)) return turns.get(ticket);
+      const v = state === 'merged'
+        ? (await list()).items.find(v => v.ticket === ticket && v.state === 'merged')
+        : await item(ticket);
+      if (state && v?.state === state) return v;
+      const j = center.snapshot(project).jobs.find(j => j.ticket === ticket);
+      if (['failed', 'held'].includes(j?.status) || v?.state === 'blocked') assert.fail(j.reason + ' / ' + v?.reason);
+      await sleep(60);
+    }
+    assert.fail('timeout ' + (state || 'turn') + ' ' + JSON.stringify(await item(ticket)));
+  };
+  const op = (v, action, extra = {}) => call('work/' + action, { job: v.job, revision: v.revision, updated: v.updated,
+    candidate: v.plan?.candidate, actor, ...extra });
+  const approve = async v => {
+    await op(v, 'load');
+    const test = await item(v.ticket);
+    await op(test, 'pass', { note: '组合通过' });
+    return op(await item(v.ticket), 'publish');
+  };
+  await call('start');
+  return { ...r, get store() { return store; }, project, get center() { return center; },
+    dispatch, create, wait, list, item, op, approve, call, save, turns, validators, restart };
+}
+
+test('ordinary delivery checks a real checkout, merges without a click, then waits for producer acceptance', async t => {
+  const q = await setup(t, { automatic: true });
+  const id = q.create('自动合入'), file = 'Source/A.cpp';
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'new camera', turn.cwd);
+  turn.send(review(file));
+  const v = await q.wait(id, 'merged');
+  assert.equal(v.evidence.method, 'checkout');
+  assert.equal(v.awaitingAcceptance, true);
+  assert.match(v.evidence.note, /未运行额外/);
+  assert.equal(q.read(file, v.verifyPath), 'new camera');
+  assert.equal(q.read(file), 'new camera');
+  assert.equal(q.git('rev-parse', 'HEAD'), v.plan.candidate);
+  assert.equal(q.git('status', '--porcelain'), '');
+  const pending = q.store.get(id);
+  assert.equal(pending.status, 'review');
+  assert.equal(pending.pendingIntegration, false);
+  assert.equal(pending.events.at(-1).action, 'merge');
+  assert.equal(pending.events.some(e => e.action === 'accept'), false);
+  assert.equal(q.center.snapshot(q.project).ueActive, 0);
+  const done = q.store.action(id, 'accept', { actor, revision: pending.revision });
+  assert.equal(done.status, 'done');
+  assert.equal(done.events.at(-1).actor, actor);
+  assert.equal((await q.list()).items[0].awaitingAcceptance, false);
+  assert.equal(q.git('rev-parse', 'HEAD'), v.plan.candidate);
+});
+
+const pch = 'Intermediate/Build/Win64/SharedPCH.h.pch';
+function addUE(q) {
+  q.write('Test.uproject', '{}');
+  q.write('.gitignore', 'Saved/\nIntermediate/\n');
+  q.git('add', 'Test.uproject', '.gitignore');
+  q.git('commit', '-qm', 'UE fixture');
+}
+
+async function cacheResult(q, job) {
+  for (let i = 0; i < 600; ++i) {
+    const entry = (await q.list()).items.find(item => item.job === job);
+    if (entry?.cacheCleanup?.finishedAt) return entry.cacheCleanup;
+    await sleep(75);
+  }
+  assert.fail('no cache cleanup receipt for job ' + job);
+}
+
+test('accepted caches survive restart as pending, wait for another agent, then clean only the accepted worktree', async t => {
+  const q = await setup(t, { automatic: true });
+  addUE(q);
+  const first = q.create('已合入'), other = q.create('工作中');
+  const opt = { dynamic: false, paths: ['Intermediate', 'Source/A.cpp'], ue: true };
+  await q.dispatch(first, opt);
+  const turn = await q.wait(first);
+  q.write('Source/A.cpp', 'delivered', turn.cwd);
+  q.write(pch, 'task cache', turn.cwd);
+  turn.send(review('Source/A.cpp'));
+  const v = await q.wait(first, 'merged');
+  assert.equal(v.cacheCleanup, undefined);
+  q.write(pch, 'verification cache', v.verifyPath);
+  q.write(pch, 'main cache');
+  await q.call('pause');
+  const done = q.store.action(first, 'accept', { actor });
+  assert.equal((await q.list()).items[0].cacheCleanup.state, 'pending');
+  await q.restart();
+  assert.equal(q.read(pch, turn.cwd), 'task cache');
+  await q.dispatch(other, opt);
+  await q.call('start');
+  const active = await q.wait(other);
+  q.write(pch, 'other cache', active.cwd);
+  assert.equal(q.read(pch, turn.cwd), 'task cache');
+  assert.equal(q.center.workshop.cleaning, undefined);
+  active.send(review());
+  const next = await q.wait(other, 'empty');
+  const saved = await cacheResult(q, v.job);
+  assert.equal(saved.state, 'done', JSON.stringify(saved));
+  assert.equal(saved.files, 1);
+  assert.equal(saved.bytes, 10);
+  assert.equal(existsSync(join(turn.cwd, pch)), false);
+  assert.equal(q.read(pch, active.cwd), 'other cache');
+  assert.equal(q.read(pch, v.verifyPath), 'verification cache');
+  assert.equal(q.read(pch), 'main cache');
+  assert.equal(q.read('Source/A.cpp', turn.cwd), 'delivered');
+  assert.equal(q.store.get(first).revision, done.revision);
+  assert.equal(q.center.snapshot(q.project).jobs.find(j => j.id === v.job).status, 'done');
+  const log = q.center.events(v.job).events;
+  assert.equal(log.filter(e => e.text.includes('已清理')).length, 1);
+  assert.deepEqual(log.slice(-2).map(e => e.text), ['验收通过', saved.message]);
+  q.store.action(first, 'reopen', { actor, text: '验收后调整' });
+  assert.equal(q.center.snapshot(q.project).available.find(t => t.id === first).resumeFrom, v.job);
+  await q.call('pause');
+  q.store.action(other, 'accept', { actor });
+  q.store.action(other, 'reopen', { actor, text: '立即重新打开' });
+  await q.call('start');
+  assert.equal((await cacheResult(q, next.job)).state, 'skipped');
+  assert.equal(q.read(pch, active.cwd), 'other cache');
+});
+
+test('two automatic deliveries wait for UE, respect pause, and recheck the second against the new main', async t => {
+  const q = await setup(t, { automatic: true });
+  const first = q.create('相机'), second = q.create('音量'), holder = q.create('占用 UE');
+  const base = q.git('rev-parse', 'HEAD');
+  const a = 'Source/A.cpp', b = 'Source/B.cpp';
+  await q.dispatch(holder, { dynamic: false, paths: ['Content/L.umap'], ue: true });
+  const occupied = await q.wait(holder);
+  await q.dispatch(first, { dynamic: false, paths: [a], ue: false });
+  await q.dispatch(second, { dynamic: false, paths: [b], ue: false });
+  const camera = await q.wait(first), sound = await q.wait(second);
+  q.write(a, 'camera', camera.cwd);
+  q.write(b, 'volume', sound.cwd);
+  camera.send(review(a));
+  await q.wait(first, 'ready');
+  sound.send(review(b));
+  const prior = await q.wait(second, 'ready');
+  assert.equal(prior.plan.target, base);
+  assert.equal(q.store.get(first).pendingIntegration, true);
+  await q.call('pause');
+  occupied.send(review());
+  await q.wait(holder, 'empty');
+  q.center.pump();
+  assert.equal(q.git('rev-parse', 'HEAD'), base);
+  assert.equal((await q.item(first)).state, 'ready');
+  assert.equal(q.store.get(holder).pendingIntegration, false);
+  await q.call('start');
+  const one = await q.wait(first, 'merged'), two = await q.wait(second, 'merged');
+  assert.equal(one.evidence.target, base);
+  assert.equal(two.evidence.target, one.merged);
+  assert.notEqual(two.merged, prior.plan.candidate);
+  assert.equal(q.git('rev-parse', 'HEAD'), two.merged);
+  assert.equal(q.read(a), 'camera');
+  assert.equal(q.read(b), 'volume');
+  assert.equal(q.read(a, two.verifyPath), 'camera');
+  for (const id of [first, second, holder]) {
+    assert.equal(q.store.get(id).status, 'review');
+    assert.equal(q.store.get(id).pendingIntegration, false);
+  }
+});
+
+test('auto publish preserves human files and does not loop; a retry retains the original verification', async t => {
+  const q = await setup(t, { automatic: true });
+  const file = 'Content/L.umap', id = q.create('本地变更保护');
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: true });
+  const turn = await q.wait(id);
+  q.write(file, 'edited map', turn.cwd);
+  q.write('notes.md', 'human notes');
+  turn.send(review(file));
+  const blocked = await q.wait(id, 'passed');
+  assert.match(blocked.reason, /本地改动/);
+  assert.equal(q.store.get(id).pendingIntegration, true);
+  assert.throws(() => q.store.action(id, 'accept', { actor }), /尚未合入/);
+  assert.equal(q.read(file), 'map');
+  assert.equal(q.read('notes.md'), 'human notes');
+  assert.equal((await q.list()).locks[0].ticket, id);
+  q.center.pump();
+  assert.equal((await q.item(id)).updated, blocked.updated);
+  q.write('notes.md', '\uFEFF人工\r\n');
+  await q.op(blocked, 'publish');
+  assert.equal(q.read(file), 'edited map');
+  assert.equal(q.store.get(id).status, 'review');
+  assert.deepEqual((await q.list()).locks, []);
+  q.store.action(id, 'reopen', { actor, text: '继续调整' });
+  assert.equal(q.store.get(id).status, 'open');
+  assert.equal(q.read(file), 'edited map');
+  assert.equal(q.center.snapshot(q.project).available.find(t => t.id === id).resumeFrom, blocked.job);
+});
+
+test('a local commit through the board unblocks automatic integration and preserves the producer edit', async t => {
+  const q = await setup(t, { automatic: true });
+  const file = 'Source/A.cpp', id = q.create('保留人工提交');
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'camera', turn.cwd);
+  q.write('notes.md', 'notes from the producer');
+  turn.send(review(file));
+  const blocked = await q.wait(id, 'passed');
+  assert.match(blocked.reason, /本地改动/);
+  const { head, branch, changes } = await q.call('work/scan', { force: true });
+  assert.deepEqual(changes.map(f => f.path), ['notes.md']);
+  const { commit } = await q.call('work/commit', { head, branch, message: '保留批注',
+    files: changes.map(({ path, version }) => ({ path, version })) });
+  const merged = await q.wait(id, 'merged');
+  assert.equal(merged.evidence.target, commit);
+  assert.notEqual(merged.merged, blocked.plan.candidate);
+  assert.equal(q.read('notes.md'), 'notes from the producer');
+  assert.equal(q.read(file), 'camera');
+  assert.equal(q.git('status', '--porcelain'), '');
+  assert.equal(q.store.get(id).status, 'review');
+});
+
+test('two real jobs on one file produce a linked conflict ticket, independent resolution and one approved publication', async t => {
+  const q = await setup(t);
+  const file = 'Source/A.cpp';
+  const a = q.create('战斗'), b = q.create('移动');
+  const params = { paths: [file], ue: false, dynamic: false };
+  await q.dispatch(a, params);
+  await q.dispatch(b, params);
+  const aa = await q.wait(a), bb = await q.wait(b);
+  assert.equal(aa.source, undefined);
+  assert.notEqual(aa.cwd, bb.cwd);
+  q.write(file, '任务 A\n', aa.cwd);
+  q.write(file, '任务 B\n', bb.cwd);
+  aa.send(review(file));
+  const first = await q.wait(a, 'ready');
+  bb.send(review(file));
+  const uncombined = await q.wait(b, 'ready');
+  assert.equal(uncombined.plan.target, first.plan.target);
+  assert.throws(() => q.store.action(a, 'accept', { actor }), /合入/);
+  await q.approve(first);
+  assert.equal(q.read(file), '任务 A\n');
+  const blocked = await q.wait(b, 'fixing');
+  assert.equal(blocked.plan.target, first.plan.candidate);
+  await assert.rejects(q.op(uncombined, 'load'), /版本/);
+  const merge = blocked.repairTicket;
+  const card = q.store.get(merge);
+  assert.match(card.description, /战斗的原始描述/);
+  assert.match(card.description, /移动的原始描述/);
+  assert.match(card.description, /Source\/A.cpp/);
+  assert.equal(card.status, 'open');
+  assert.throws(() => q.store.action(merge, 'claim', { actor }), /工作区/);
+  assert.throws(() => q.store.action(b, 'reopen', { actor, text: 'uncoordinated' }), /合并需求/);
+  assert.equal(q.store.list({project:q.project}).length, 3);
+  await q.dispatch(merge, { ...params, paths: [file, 'Tests/Camera.test.cpp'] });
+  const fixer = await q.wait(merge);
+  assert.equal(fixer.grant.workspace.repair.incoming, blocked.tip);
+  for (const id of [a,b]) {
+    const snapshot = JSON.parse((await fixer.source.call({ ticket: id })).text);
+    assert.equal(snapshot.delivery.description, q.store.get(id).description);
+    assert.match(snapshot.delivery.result, /已实现/);
+    assert.equal(snapshot.delivery.verification, '单项通过');
+    assert.equal(snapshot.tip, id === a ? first.tip : blocked.tip);
+  }
+  await assert.rejects(fixer.source.call({ ticket: merge }), /不属于/);
+  assert.match(q.read(file, fixer.cwd), /<<<<<<<[\s\S]*任务 A[\s\S]*任务 B/);
+  q.write(file, '保留任务 A 和任务 B\n', fixer.cwd);
+  q.write('Tests/Camera.test.cpp', 'test both behaviors\n', fixer.cwd);
+  fixer.send(review(file, 'Tests/Camera.test.cpp'));
+  const attention = await q.wait(merge, 'attention');
+  assert.deepEqual(attention.plan.resolution.tests, ['Tests/Camera.test.cpp']);
+  assert.deepEqual(attention.plan.resolution.extra, ['Tests/Camera.test.cpp']);
+  await assert.rejects(q.op(attention, 'load'), /阶段/);
+  const diff = await q.call('work/diff', { job: attention.job, path: file, resolution: true });
+  assert.match(diff.diff, /-<<<<<<<.*\n/);
+  await q.op(attention, 'confirm-scope', { note: '已检查新增测试，同时覆盖双方功能' });
+  await q.approve(await q.wait(merge, 'ready'));
+  assert.equal(q.read(file), '保留任务 A 和任务 B\n');
+  const resolved = (await q.list()).items.find(v => v.ticket === b);
+  assert.deepEqual(resolved.plan.conflicts, []);
+  assert.equal(resolved.plan.candidate, q.git('rev-parse', 'HEAD'));
+  const mainDiff = await q.call('work/diff', { job: resolved.job, path: file });
+  assert.match(mainDiff.diff, /保留任务 A 和任务 B/);
+  assert.doesNotMatch(mainDiff.diff, /<<<<<<</);
+  for (const id of [a,b,merge]) {
+    assert.equal(q.store.get(id).status, 'review');
+    assert.equal(q.store.action(id, 'accept', { actor }).status, 'done');
+  }
+  assert.equal(q.git('status', '--porcelain'), '');
+});
+
+test('a locked Windows asset blocks the whole checkout; retry keeps approval and releases locks', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const q = await setup(t);
+  const sound = 'Content/Audio/湖岸 & 风声.uasset', added = 'Content/Audio/新音效.uasset', code = 'Source/A.cpp';
+  q.write(sound, Buffer.from([0, 1, 2]));
+  q.git('add', '--', sound);
+  q.git('commit', '-qm', 'original audio');
+  const ticket = q.create('替换音效');
+  await q.dispatch(ticket, { dynamic: false, paths: [sound, added, code], ue: true });
+  const turn = await q.wait(ticket);
+  q.write(sound, Buffer.from([0, 3, 4]), turn.cwd);
+  q.write(added, 'another sound', turn.cwd);
+  q.write(code, 'audio change\n', turn.cwd);
+  turn.send(review(sound, added, code));
+  await q.op(await q.wait(ticket, 'ready'), 'load');
+  await q.op(await q.item(ticket), 'pass', { note: '已试听' });
+  const approved = await q.item(ticket);
+
+  // Allow ordinary reads and writes; only replacement is denied, as with a loaded UE package.
+  const shell = join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const holder = spawn(shell, ['-NoProfile', '-NonInteractive', '-Command',
+    '$ErrorActionPreference = "Stop"; $f = [IO.File]::Open($env:QB_TEST_FILE, "Open", "Read", "ReadWrite");' +
+    'try { [Console]::WriteLine("held"); [Console]::ReadLine() | Out-Null } finally { $f.Dispose() }'],
+  { cwd: q.dir, env: { ...process.env, QB_TEST_FILE: join(q.cwd, sound) }, windowsHide: true });
+  const exited = once(holder, 'exit');
+  try {
+    const [signal] = await Promise.race([once(holder.stdout, 'data'), exited]);
+    assert.match(String(signal), /held/);
+    await assert.rejects(q.op(approved, 'publish'), /无法替换.*湖岸.*本次未写入.*UE/);
+    assert.equal(q.git('rev-parse', 'HEAD'), approved.plan.target);
+    assert.equal(q.git('status', '--porcelain'), '');
+    assert.equal((await q.call('work/scan', { force: true })).total, 0);
+    assert.equal(q.store.get(ticket).status, 'review');
+    assert.equal((await q.list()).locks.filter(lock => lock.ticket === ticket).length, 2);
+  } finally {
+    holder.stdin.end('\n');
+    await exited;
+  }
+  const retry = await q.item(ticket);
+  assert.equal(retry.state, 'passed');
+  assert.deepEqual(retry.evidence, approved.evidence);
+  assert.equal((await q.op(retry, 'publish')).commit, approved.plan.candidate);
+  assert.equal(q.git('status', '--porcelain'), '');
+  assert.equal(q.read(added), 'another sound');
+  assert.equal(q.store.get(ticket).status, 'review');
+  assert.equal(q.store.action(ticket, 'accept', { actor }).status, 'done');
+  assert.equal((await q.list()).locks.length, 0);
+});
+
+test('asset survives UE release, reader resumes in same directory, rework keeps branch, approval refuses drift', async t => {
+  const q = await setup(t);
+  addUE(q);
+  const map = 'Content/L.umap';
+  const preview = 'Saved/QA/林间.webp';
+  const bytes = readFileSync(new URL('../sample/island.webp', import.meta.url));
+  const a = q.create('地图 A'), b = q.create('地图 B');
+  await q.dispatch(a);
+  const start = await q.wait(a);
+  start.send(claim([map, 'Saved/QA', 'Intermediate']));
+  const edit = await q.wait(a);
+  assert.equal(start.id, edit.id);
+  assert.equal(start.cwd, edit.cwd);
+  assert.equal(edit.grant.ue, true);
+  q.write(map, 'A map', edit.cwd);
+  q.write(preview, bytes, edit.cwd);
+  q.write(pch, 'keep before acceptance', edit.cwd);
+  edit.send(claim(['Source/B.cpp']));
+  const end = await q.wait(a);
+  assert.equal(end.grant.ue, false);
+  await q.dispatch(b, { dynamic: false, paths: [map], ue: true });
+  const queued = () => q.center.snapshot(q.project).jobs.find(j => j.ticket === b);
+  assert.match(queued().reason, /资产/);
+  end.send({ ...review(map), images: [preview] });
+  const v = await q.wait(a, 'ready');
+  const submitted = q.store.get(a).events.find(e => e.action === 'submit');
+  assert.equal(submitted.images[0].name, '林间.webp');
+  assert.ok(bytes.equals(q.store.image(submitted.images[0].id).data));
+  assert.deepEqual(v.files, [map]);
+  assert.equal(queued().status, 'queued');
+  assert.equal((await q.list()).locks[0].ticket, a);
+  await assert.rejects(q.call('work/save', { path: 'notes.md', version: 'bad', text: 'unsafe' }));
+  q.store.action(a, 'reopen', { actor, text: '请修正' });
+  await q.dispatch(a, { dynamic: false, paths: [map], ue: true, resumeFrom: v.job });
+  const second = await q.wait(a);
+  assert.equal(second.id, start.id);
+  assert.equal(second.cwd, start.cwd);
+  assert.equal(q.read(map, second.cwd), 'A map');
+  q.write(map, 'A map v2', second.cwd);
+  second.send(review(map));
+  const redo = await q.wait(a, 'ready');
+  assert.deepEqual(q.store.get(a).events.filter(e => e.action === 'submit').map(e => e.images.length), [1, 0]);
+  await q.op(redo, 'load');
+  const test = await q.item(a);
+  assert.equal(q.center.snapshot(q.project).ueActive, 1);
+  await q.op(test, 'pass', { note: '地图就绪' });
+  const verified = await q.item(a);
+  q.write('notes.md', '人工提交');
+  q.git('commit', '-am', 'human');
+  await assert.rejects(q.op(verified, 'publish'), /主线已变化/);
+  assert.equal(q.read(map), 'map');
+  await q.op(await q.item(a), 'retry');
+  const next = await q.wait(a, 'ready');
+  assert.notEqual(next.plan.candidate, verified.plan.candidate);
+  await q.approve(next);
+  const turnB = await q.wait(b);
+  assert.equal(q.read(map, turnB.cwd), 'A map v2');
+  assert.equal(q.read(pch, edit.cwd), 'keep before acceptance');
+  q.store.action(a, 'accept', { actor });
+  turnB.send(review());
+  const result = await cacheResult(q, next.job);
+  assert.equal(result.state, 'done', JSON.stringify(result));
+  assert.equal(existsSync(join(edit.cwd, pch)), false);
+  assert.ok(bytes.equals(readFileSync(join(edit.cwd, preview))));
+  assert.ok(bytes.equals(q.store.image(submitted.images[0].id).data));
+  assert.equal(q.read('notes.md'), '人工提交');
+});
+
+test('an incompatible green merge creates just one repair and withdrawal keeps the human working copy', async t => {
+  const q = await setup(t);
+  const id = q.create('组合回归');
+  await q.dispatch(id, { dynamic: false, paths: ['Source'], ue: false });
+  const turn = await q.wait(id);
+  q.write('Source/B.cpp', 'new behavior', turn.cwd);
+  q.write('Source/A.cpp', 'new api');
+  q.git('commit', '-am', 'human changes contract');
+  turn.send(review('Source/B.cpp'));
+  const v = await q.wait(id, 'ready');
+  await q.op(v, 'load');
+  const testing = await q.item(id);
+  await q.op(testing, 'fail', { note: '组合调用失败' });
+  const conflict = await q.item(id);
+  assert.equal(conflict.state, 'fixing');
+  assert.match(q.store.get(conflict.repairTicket).description, /组合调用失败/);
+  await assert.rejects(q.op(testing, 'fail', { note: 'double post' }));
+  assert.equal(q.store.list({project:q.project}).length, 2);
+  await assert.rejects(q.call('settings', { ...q.save, isolated: false }));
+  await q.op(conflict, 'withdraw', { confirm: conflict.tip });
+  assert.equal(q.store.get(id).status, 'open');
+  assert.equal(q.store.get(conflict.repairTicket).status, 'done');
+  assert.equal(q.read('Source/A.cpp'), 'new api');
+  assert.equal(q.read('Source/B.cpp'), 'base\n');
+});
+
+test('an agent waiting on a retained UE asset cannot deadlock its owner and gets the new version', async t => {
+  const q = await setup(t);
+  const file = 'Content/L.umap';
+  const a = q.create('先改山门'), b = q.create('后调光照');
+  await q.dispatch(a, { dynamic: false, paths: [file], ue: false });
+  const artist = await q.wait(a);
+  assert.equal(artist.grant.ue, true);
+  q.write(file, 'new map', artist.cwd);
+  await q.dispatch(b);
+  const lighting = await q.wait(b);
+  const oldBase = lighting.grant.workspace.base;
+  lighting.send(claim([file]));
+  const waitFor = () => q.center.snapshot(q.project).jobs.find(j => j.ticket === b);
+  for (let i = 0; i < 300 && !waitFor()?.request; i++) await sleep(60);
+  assert.match(waitFor().reason, /资产/);
+  artist.send(review(file));
+  const delivery = await q.wait(a, 'ready');
+  await q.approve(delivery);
+  const updated = await q.wait(b);
+  assert.equal(updated.grant.workspace.refreshedFrom, oldBase);
+  assert.equal(updated.grant.workspace.base, delivery.tip);
+  assert.equal(updated.id, lighting.id);
+  assert.equal(updated.cwd, lighting.cwd);
+  assert.equal(q.read(file, updated.cwd), 'new map');
+  q.write(file, 'new map with lighting', updated.cwd);
+  updated.send(review(file));
+  await q.approve(await q.wait(b, 'ready'));
+  assert.equal(q.read(file), 'new map with lighting');
+  assert.deepEqual((await q.list()).locks, []);
+});
+
+test('an updated map fast-forwards the same session and preserves work from earlier grants', async t => {
+  const q = await setup(t, { automatic: true });
+  const id = q.create('装配水面');
+  const map = 'Content/L.umap', script = 'Tools/Water.py', source = 'Source/A.cpp';
+  await q.dispatch(id);
+  const first = await q.wait(id);
+  first.send(claim([script, source]));
+  const prep = await q.wait(id);
+  q.write(script, 'new script', prep.cwd);
+  q.write(source, 'local edit', prep.cwd);
+  q.write(map, 'latest trees');
+  q.git('add', map);
+  q.git('commit', '-qm', 'trees');
+  const latest = q.git('rev-parse', 'HEAD');
+  prep.send(claim([map]));
+  const turn = await q.wait(id);
+  assert.equal(turn.cwd, prep.cwd);
+  assert.equal(turn.id, prep.id);
+  assert.equal(turn.grant.workspace.refreshedFrom, first.grant.workspace.base);
+  assert.equal(turn.grant.workspace.base, latest);
+  assert.equal(turn.grant.ue, true);
+  assert.equal(q.read(map, turn.cwd), 'latest trees');
+  assert.equal(q.read(script, turn.cwd), 'new script');
+  assert.equal(q.read(source, turn.cwd), 'local edit');
+  q.write(map, 'latest trees and water', turn.cwd);
+  turn.send(review(map, source, script));
+  await q.wait(id, 'merged');
+  assert.equal(q.read(map), 'latest trees and water');
+  assert.equal(q.read(script), 'new script');
+  assert.equal(q.read(source), 'local edit');
+  assert.deepEqual((await q.list()).locks, []);
+});
+
+test('restart preserves the UE lane, rejects stale verification and reuses a clean checkout only', async t => {
+  const q = await setup(t);
+  const file = 'Source/A.cpp';
+  const id = q.create('重启后验证');
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'fresh', turn.cwd);
+  turn.send(review(file));
+  await q.op(await q.wait(id, 'ready'), 'load');
+  const first = await q.item(id);
+  await q.restart();
+  assert.equal(q.center.paused, true);
+  assert.equal(q.center.snapshot(q.project).ueActive, 1);
+  const interrupted = await q.item(id);
+  assert.equal(interrupted.interrupted, true);
+  await assert.rejects(q.op(first, 'pass', { note: 'outdated' }), /版本/);
+  await assert.rejects(q.op(interrupted, 'pass', { note: 'unknown' }), /释放/);
+  await q.op(interrupted, 'release', { confirm: interrupted.plan.candidate });
+  assert.equal(q.center.snapshot(q.project).ueActive, 0);
+  await q.op(await q.item(id), 'load');
+  const restored = await q.item(id);
+  assert.equal(restored.verifyPath, first.verifyPath);
+  q.write(file, 'stray write', restored.verifyPath);
+  await assert.rejects(q.op(restored, 'pass', { note: 'dirty' }), /验证目录/);
+  assert.equal((await q.item(id)).state, 'testing');
+  q.write(file, 'fresh', restored.verifyPath);
+  await q.op(await q.item(id), 'pass', { note: 'verified' });
+  const ok = await q.item(id);
+  await assert.rejects(q.op(ok, 'publish', { candidate: first.plan.target }), /候选/);
+  await q.op(ok, 'publish');
+  assert.equal(q.read(file), 'fresh');
+  // Reopening after publication keeps the optional conversation but creates
+  // a new branch at the latest formal commit, unlike a pre-merge return.
+  q.store.action(id, 'reopen', { actor, text: '下一轮' });
+  q.write('Source/B.cpp', 'new main');
+  q.git('commit', '-am', 'new main');
+  await q.dispatch(id, { dynamic: false, ue: false, paths: [file], resumeFrom: first.job });
+  await q.call('start');
+  const again = await q.wait(id);
+  assert.equal(again.id, turn.id);
+  assert.notEqual(again.cwd, turn.cwd);
+  assert.equal(q.read('Source/B.cpp', again.cwd), 'new main');
+  again.send(review());
+  await q.wait(id, 'empty');
+  assert.equal((await q.list()).items.find(item => item.job === first.job).awaitingAcceptance, false);
+});
+
+test('auto verification separates infrastructure trouble from a regression and never approves itself', async t => {
+  const q = await setup(t);
+  const file = 'Source/B.cpp';
+  const id = q.create('验证自动化');
+  const config = code => q.validators.set(key(q.cwd), { program: process.execPath, auto: true, args: [
+    '-e', "console.log(process.env.QB_CANDIDATE);process.exitCode=" + code,
+  ] });
+  config(3);
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'candidate', turn.cwd);
+  turn.send(review(file));
+  const fail = await q.wait(id, 'testing');
+  assert.match(fail.reason, /退出码 3/);
+  assert.equal(q.store.list({ project: q.project }).length, 1);
+  await q.op(fail, 'release', { confirm: fail.plan.candidate });
+  assert.equal((await q.item(id)).state, 'ready');
+  config(42);
+  await q.op(await q.item(id), 'retry');
+  const fixing = await q.wait(id, 'fixing');
+  const repair = q.store.get(fixing.repairTicket);
+  assert.match(repair.description, /退出码 42/);
+  assert.equal(repair.status, 'open');
+  assert.equal(q.read(file), 'base\n');
+  await q.op(fixing, 'withdraw', { confirm: fixing.tip });
+  config(0);
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const fresh = await q.wait(id);
+  q.write(file, 'fixed', fresh.cwd);
+  fresh.send(review(file));
+  const published = await q.wait(id, 'merged');
+  assert.equal(published.evidence.actor, '本机验证程序');
+  assert.ok(published.evidence.note.includes(published.plan.candidate));
+  assert.equal(q.store.get(id).status, 'review');
+  assert.equal(q.read(file), 'fixed');
+});

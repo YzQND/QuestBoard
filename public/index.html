@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>QuestBoard · 需求看板</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/board.css" />
+    <link rel="stylesheet" href="/center.css" />
+    <link rel="stylesheet" href="/workshop.css" />
+    <link rel="stylesheet" href="/project.css" />
+    <script defer src="/lucide.js"></script>
+    <script type="module" src="/board.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap top">
+        <div class="brand"><img src="/mark.svg" alt="" width="35" height="35" /><b>QuestBoard</b></div>
+        <span class="rule"></span>
+        <button class="flat" id="project" data-do="projects" aria-label="切换项目" data-en-label="Switch project" aria-haspopup="true">
+          选择项目
+        </button>
+        <div class="spacer"></div>
+        <span id="sync" role="status" data-en="Connecting">连接中</span>
+        <button class="flat" type="button" id="language" data-do="language" title="Switch to English"
+          aria-label="Switch to English" lang="en">
+          <i data-icon="Languages"></i><span>EN</span>
+        </button>
+        <button type="button" id="wb-badge" data-do="ac-changes" title="查看正式工程本地变更" data-en-title="View local changes" hidden></button>
+        <button class="control" id="center-toggle" data-do="center" title="Agent 控制中心" data-en-title="Agent Center" aria-pressed="false">
+          <i data-icon="PanelsTopLeft"></i><span data-en="Agent Center">Agent 控制中心</span>
+        </button>
+        <button class="control" data-do="guide" title="Agent 接入" data-en-title="Connect an agent">
+          <i data-icon="SquareTerminal"></i><span data-en="Connect agent">Agent 接入</span>
+        </button>
+        <span class="rule"></span>
+        <button class="flat" data-do="profile" id="profile" title="设置操作人名称" data-en-title="Set display name"></button>
+      </div>
+    </header>
+    <main class="wrap" id="tickets">
+      <div class="titleline">
+        <h1 data-en="Tickets">需求看板</h1>
+        <span id="total"></span>
+        <div class="spacer"></div>
+        <button class="flat" id="agents" data-do="agents"></button>
+        <button class="primary" data-do="new" title="新建需求 (N)" data-en-title="New ticket (N)"><i data-icon="Plus"></i><span data-en="New ticket">新建需求</span></button>
+      </div>
+      <div class="toolbar">
+        <div class="switch">
+          <button data-do="board"><i data-icon="Columns3"></i><span data-en="Board">看板</span></button>
+          <button data-do="list"><i data-icon="List"></i><span data-en="List">列表</span></button>
+        </div>
+        <span class="rule"></span>
+        <button class="flat" data-do="filter" aria-haspopup="true">
+          <i data-icon="ListFilter"></i><span data-en="Filter">筛选</span><span id="filtercount"></span>
+        </button>
+        <button class="flat" data-do="sort" aria-haspopup="true">
+          <i data-icon="ArrowDownWideNarrow"></i><span id="sortname" data-en="Priority">优先级</span
+          ><i data-icon="ChevronDown"></i>
+        </button>
+        <div class="spacer"></div>
+        <label class="search"
+          ><i data-icon="Search"></i
+          ><input
+            id="search"
+            type="search"
+            maxlength="200"
+            placeholder="搜索需求或编号" data-en-label="Search tickets or IDs"
+            aria-label="搜索需求或编号"
+          /><kbd>/</kbd></label
+        >
+      </div>
+      <div id="chips"></div>
+      <div id="workspace" aria-live="polite"></div>
+    </main>
+    <main class="wrap" id="center" hidden></main>
+    <div id="pop" hidden></div>
+    <dialog id="panel" aria-labelledby="dialogTitle"></dialog>
+    <dialog id="viewer"></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

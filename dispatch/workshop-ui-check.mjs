@@ -1,0 +1,242 @@
+// End-to-end UI exercise. No real board, account, game project or UE process.
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import { Store } from '../store.mjs';
+import { createServer } from '../http.mjs';
+import { Center } from './center.mjs';
+import { repo } from './fixture.mjs';
+
+let cleanup;
+const game = repo({ after(fn) { cleanup = fn; } });
+game.write('Demo.uproject', '{}');
+game.write('.gitignore', 'Saved/\nIntermediate/\n');
+game.git('add', 'Demo.uproject', '.gitignore');
+game.git('commit', '-qm', 'mock build');
+const cacheFile = 'Intermediate/Build/Win64/SharedPCH.h.pch';
+const capture = 'Saved/QA/山门预览.webp';
+const originalImage = readFileSync('sample/gate.webp');
+const store = new Store(':memory:');
+const project = store.createProject({ name: '云海行记 · 测试工程' }).id;
+const ticket = store.create({ project, title: '调整山道相机跟随距离', category: '程序',
+  description: '相机移出遮挡后平滑恢复，保持山门构图。' });
+const demo = {
+  name: '离线模拟', phases: false,
+  async create({ cwd, tools }) {
+    assert.notEqual(cwd, game.cwd);
+    return {
+      open() {
+        return { id: 'ui-demo', async run() {
+          const { grant } = JSON.parse((await tools.find(tool => tool.name === 'questboard_read').call({})).text);
+          assert.equal(grant.workspace.path, cwd);
+          game.write('Source/A.cpp', 'camera distance = 650\n', cwd);
+          game.write(capture, originalImage, cwd);
+          game.write(cacheFile, Buffer.alloc(1024 * 1024), cwd);
+          return { status: 'completed', answer: JSON.stringify({ status: 'review', result: '完成相机跟随调节',
+            verification: '离线模拟通过', files: ['Source/A.cpp'], images: [capture] }) };
+        } };
+      },
+      async close() {},
+    };
+  },
+};
+const center = new Center(store, new Map([['demo', demo]]));
+center.start();
+const server = createServer(store, center, { preview: true, guide: join(game.dir, 'QuestBoardForAgent.md') });
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+let browser, page;
+const errors = [];
+try {
+  mkdirSync('test-results', { recursive: true });
+  browser = await chromium.launch({ channel: process.env.QB_BROWSER || 'msedge' });
+  page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(25000);
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('request', req => { if (!req.url().startsWith(origin + '/')) errors.push('外部请求 ' + req.url()); });
+  const item = selector => page.locator(selector).first();
+  const click = action => item('[data-do="' + action + '"]:visible').click();
+  const form = '#panel form';
+  const send = async () => {
+    await page.locator(form + ' button.primary').click();
+    await page.waitForSelector('#panel', { state: 'hidden' });
+  };
+  const tab = name => page.click('[data-tab=' + name + ']');
+  const screen = async name => {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.screenshot({ path: 'test-results/workshop-' + name + '.png', fullPage: true });
+  };
+  const notice = message => page.locator('#panel .error').filter({ hasText: message }).waitFor();
+  const change = path => page.locator('[data-do=wb-pick][data-path="' + path + '"]');
+  const all = page.getByRole('checkbox', { name: '全选可提交文件' });
+  const version = async () => (await center.command('/api/center/work/list', { project, cwd: game.cwd })).items[0];
+  await page.goto(origin);
+  assert.match(await page.title(), /预览/);
+  await click('center');
+  await click('ac-settings');
+  await page.fill('#panel input[name=cwd]', game.cwd);
+  await page.check('#panel input[name=isolated]');
+  await page.uncheck('#panel input[name=network]');
+  await send();
+  assert.equal(center.snapshot(project).settings.isolated, true);
+  await click('ac-dispatch');
+  await page.fill('#panel textarea[name=paths]', 'Source/A.cpp\nSaved/QA\nIntermediate');
+  await send();
+  await click('ac-start');
+  await send();
+  await click('ac-work');
+  await page.waitForSelector('#wb-item .wb-actions [data-do=detail]', { timeout: 60000 });
+  const v = await version();
+  assert.equal(v.state, 'merged');
+  assert.equal(v.evidence.method, 'checkout');
+  assert.equal(store.get(ticket.id).status, 'review');
+  assert.equal(game.git('rev-parse', 'HEAD'), v.plan.candidate);
+  assert.equal(game.read('Source/A.cpp'), 'camera distance = 650\n');
+  assert.equal(game.read('Source/A.cpp', v.verifyPath), 'camera distance = 650\n');
+  assert.equal(await page.locator('[data-do=wb-load], [data-do=wb-publish], [data-do=wb-pass]').count(), 0);
+  const receipt = store.get(ticket.id).events.find(e => e.action === 'submit');
+  assert.deepEqual(receipt.images.map(i => i.name), ['山门预览.webp']);
+  assert.deepEqual(v.files, ['Source/A.cpp']);
+  assert.ok(existsSync(join(v.task.path, cacheFile)));
+  await page.click('#wb-item .wb-actions [data-do=detail]');
+  await page.locator('.delivery img[alt="山门预览.webp"]').waitFor();
+  await page.click('.delivery [data-do=preview]');
+  await page.waitForFunction(() => document.querySelector('#viewer img')?.naturalWidth > 0);
+  await click('hide');
+  await screen('delivery-images');
+  await page.click('#panel [data-do=close]');
+  await click('wb-diff');
+  await page.locator('#panel .add').filter({ hasText: 'camera distance' }).waitFor();
+  await page.click('#panel [data-do=close]');
+  await screen('verify');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await screen('mobile');
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await click('center');
+  await page.waitForSelector('[data-do=accept-card]');
+  await screen('approve');
+  await click('accept-card');
+  await page.waitForSelector('[data-do=accept-card]', { state: 'detached' });
+  assert.equal(store.get(ticket.id).status, 'done');
+  assert.equal(game.git('rev-parse', 'HEAD'), v.plan.candidate);
+  assert.ok(await page.locator('#panel').isHidden());
+  await click('center');
+  await click('ac-work');
+  await page.locator('.wb-cache').filter({ hasText: '已清理 1 个缓存文件，合计 1.0 MiB' }).waitFor({ timeout: 60000 });
+  assert.ok(!existsSync(join(v.task.path, cacheFile)));
+  assert.ok(originalImage.equals(readFileSync(join(v.task.path, capture))));
+  await screen('cache');
+  // Only the test owns the original image. Even an empty ignored Saved/
+  // folder prevents the separate manual retirement of the worktree.
+  unlinkSync(join(v.task.path, capture));
+  rmdirSync(join(v.task.path, 'Saved/QA'));
+  rmdirSync(join(v.task.path, 'Saved'));
+  await click('wb-retire');
+  await send();
+  assert.ok((await version()).retiredAt);
+  assert.ok(originalImage.equals(store.image(receipt.images[0].id).data));
+  assert.equal(game.git('rev-parse', 'refs/heads/' + v.task.name), v.plan.tip);
+  await tab('changes');
+  await all.waitFor();
+  assert.ok(await all.isDisabled());
+  await tab('tree');
+  await page.waitForSelector('[data-do=wb-new]');
+  await screen('tree');
+  await page.click('[data-do=wb-open][data-path="notes.md"]');
+  await page.fill('#panel textarea[name=text]', '人工备注\n');
+  game.write('notes.md', '刚由外部编辑器保存\n');
+  await page.click(form + ' button.primary');
+  await notice('磁盘上的文件已更新');
+  assert.match(game.read('notes.md'), /外部编辑器/);
+  await page.click('.wb-conflict summary');
+  await page.locator('.wb-conflict pre').filter({ hasText: '外部编辑器' }).waitFor();
+  await click('wb-save-copy');
+  await page.fill('#panel input[name=filename]', 'notes-copy.md');
+  await send();
+  assert.equal(game.read('notes-copy.md'), '人工备注\n');
+  assert.match(game.read('notes.md'), /外部编辑器/);
+  await page.click('[data-do=wb-folder][data-path=Source]');
+  await page.waitForSelector('[data-path="Source/B.cpp"]');
+  await click('wb-new');
+  await page.fill('#panel [name=filename]', '跟随参数.md');
+  await page.fill('#panel [name=text]', '初始构图\n');
+  await send();
+  assert.equal(game.read('Source/跟随参数.md'), '初始构图\n');
+  // A save refresh must stay in Source instead of resetting to the root.
+  await page.waitForSelector('[data-do=wb-open][data-path="Source/跟随参数.md"]');
+  game.write('Source/staged.cpp', 'external\n');
+  game.git('add', '--', 'Source/staged.cpp');
+  await tab('changes');
+  await change('Source/staged.cpp').waitFor();
+  const checked = () => page.locator('[data-do=wb-pick]:checked').count();
+  assert.ok(await change('Source/staged.cpp').isDisabled());
+  await all.click();
+  assert.equal(await checked(), 3);
+  assert.ok(await all.isChecked());
+  assert.ok(!await change('Source/staged.cpp').isChecked());
+  await all.click();
+  assert.equal(await checked(), 0);
+  assert.ok(await page.locator('[data-do=wb-commit]').isDisabled());
+  await change('Source/跟随参数.md').click();
+  assert.ok(await all.evaluate(box => box.indeterminate));
+  await page.click('[data-do=wb-diff][data-path="Source/跟随参数.md"]');
+  await page.locator('#panel .add').filter({ hasText: '初始构图' }).waitFor();
+  await page.click('#panel [data-do=close]');
+  game.write('Source/B.cpp', '外部修改\n');
+  // The next poll must see external edits without discarding valid selections.
+  await change('Source/B.cpp').waitFor();
+  assert.ok(await change('Source/跟随参数.md').isChecked());
+  assert.equal(await checked(), 1);
+  assert.ok(await all.evaluate(box => box.indeterminate));
+  await screen('changes');
+  await click('wb-commit');
+  await page.selectOption('#panel [name=ticket]', String(ticket.id));
+  await page.fill('#panel [name=message]', '记录相机跟随参数');
+  await send();
+  assert.equal(game.git('log', '-1', '--format=%s'), '记录相机跟随参数');
+  assert.match(game.git('log', '-1', '--format=%B'), /QuestBoard-Ticket: #1/);
+  assert.match(store.get(ticket.id).events.at(-1).text, /人工提交.*\n记录相机跟随参数/);
+  assert.match(game.git('status', '--short'), /notes\.md/);
+  assert.equal(game.git('diff', '--cached', '--name-only'), 'Source/staged.cpp');
+  await page.reload();
+  await page.waitForSelector('#wb-item');
+  await tab('changes');
+  await change('notes.md').check();
+  game.write('notes.md', '新变更\n');
+  await page.getByText(/部分已选文件发生变化/).waitFor();
+  assert.ok(!await change('notes.md').isChecked());
+  await click('center');
+  await page.waitForSelector('#wb-badge:visible');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await screen('notice');
+  await page.click('#wb-badge');
+  await change('Source/B.cpp').waitFor();
+  assert.ok(await page.locator('#wb-badge').isHidden());
+  for (let i = 0; i < 257; i++) game.write('Source/batch/' + i + '.cpp', 'draft');
+  await click('wb-refresh');
+  await change('Source/batch/256.cpp').waitFor();
+  await all.click();
+  assert.equal(await checked(), 260);
+  assert.ok(await page.locator('[data-do=wb-commit]').isDisabled());
+  await click('wb-first-batch');
+  assert.equal(await checked(), 256);
+  assert.ok(await all.evaluate(box => box.indeterminate));
+  assert.ok(await page.locator('[data-do=wb-commit]').isEnabled());
+  assert.ok(!await change('Source/staged.cpp').isChecked());
+  await screen('batch');
+  assert.deepEqual(errors, []);
+  console.log('Workshop UI passed · automatic integration, one-click acceptance, browsing, stale save, select all, scoped commit, external changes and mobile');
+} catch (error) {
+  console.error(errors, await page?.locator('body').innerText({ timeout: 2000 }).catch(() => ''));
+  await page?.screenshot({ path: 'test-results/workshop-error.png', fullPage: true }).catch(() => {});
+  throw error;
+} finally {
+  await browser?.close();
+  await new Promise(resolve => server.close(resolve));
+  await center.close();
+  store.close();
+  cleanup();
+}

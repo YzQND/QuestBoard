@@ -1,0 +1,34 @@
+# Per-installation storage, previews and local settings
+data/
+data-preview/
+.questboard-preview
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+validators.json
+agents.json
+runners.json
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+
+# Dependencies and generated output
+node_modules/
+test-results/
+playwright-report/
+coverage/
+dist/
+*.log
+
+# Local development tools
+.codex/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
