@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { request } from 'node:http';
 import { parseArgs } from 'node:util';
-import { check, serveMcp } from './mcp-protocol.mjs';
-import { runtime } from './runtime.mjs';
+import { check, serveMcp } from './src/mcp-protocol.mjs';
+import { runtime } from './src/runtime.mjs';
 
 // Only the operator chooses a board, identity and scope. Ignore CLI credentials.
 // An MCP tool can never supply a URL, arbitrary HTTP action or filesystem path.

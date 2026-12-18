@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { Center } from './center.mjs';
 import { taskPrompt } from '../public/prompt.js';
 

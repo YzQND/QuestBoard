@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { Center } from './center.mjs';
 
 function fixture(t) {

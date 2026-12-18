@@ -406,7 +406,7 @@ export function guide() {
     <div class="scope"><select id="scope" aria-label="${tr('接单范围', 'Claim scope')}"><option value="">${tr('全部分类', 'All categories')}</option>${options(scopes, s.filters.category, categoryLabel)}</select>
       <button class="primary" data-do="instructions" ${s.project ? '' : 'disabled'}>${icon('Copy')}${tr('复制接单指令', 'Copy instructions')}</button></div>
     <div class="standards" data-copy role="group" aria-label="${tr('手动接单制作标准', 'Standards for manual claims')}" hidden></div>
-    <h3>${tr('MCP 接单', 'Claim via MCP')}</h3><p>${tr('在外部 Agent 中将下列命令配置为本地 stdio 服务，工作目录为 QuestBoard。用独立名称替换 Art-01。命名平台和单条需求配置见 MCP.md。', 'Configure the command below as a local stdio server in your agent, with QuestBoard as the working folder. Replace Art-01 with a unique name. See MCP.md for named providers and ticket scope.')}</p>
+    <h3>${tr('MCP 接单', 'Claim via MCP')}</h3><p>${tr('在外部 Agent 中将下列命令配置为本地 stdio 服务，工作目录为 QuestBoard。用独立名称替换 Art-01。命名平台和单条需求配置见 docs/MCP.md。', 'Configure the command below as a local stdio server in your agent, with QuestBoard as the working folder. Replace Art-01 with a unique name. See docs/MCP.md for named providers and ticket scope.')}</p>
     <pre>node mcp.mjs --project ${s.project} --actor Art-01</pre>
     <h3>${tr('命令行接单', 'Claim from the command line')}</h3><p>${tr('在 QuestBoard 根目录运行。用独立名称替换 Art-01。', 'Run this in the QuestBoard root folder. Replace Art-01 with a unique agent name.')}</p>
     <pre>${command} claim-next --project ${s.project} --actor Art-01<span id="categoryArg"></span></pre>

@@ -5,7 +5,7 @@ import { dirname, join, win32 } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { deliveryImages } from './attachments.mjs';
-import { maxImageBytes } from '../images.mjs';
+import { maxImageBytes } from '../src/images.mjs';
 
 function fixture(t) {
   const temp = realpathSync.native(tmpdir());

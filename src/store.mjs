@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { managed } from './dispatch/versions.mjs';
-import { Queue, reserved, agent } from './dispatch/queue.mjs';
-import { engineProfile } from './dispatch/engines.mjs';
-import { key } from './dispatch/resources.mjs';
+import { managed } from '../dispatch/versions.mjs';
+import { Queue, reserved, agent } from '../dispatch/queue.mjs';
+import { engineProfile } from '../dispatch/engines.mjs';
+import { key } from '../dispatch/resources.mjs';
 
 const LEASE = 60 * 60 * 1000;
 const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];

@@ -4,7 +4,7 @@ import { work } from './worker.mjs';
 import { area } from './worktrees.mjs';
 import { channelLabel, engineProfile, legacyChannel, needsEditor, sameChannel } from './engines.mjs';
 import { capabilities, providers as defaults } from '../runners/index.mjs';
-import { chooseProjectFolder, setupProject } from '../project-setup.mjs';
+import { chooseProjectFolder, setupProject } from '../src/project-setup.mjs';
 import { busy, defaultStandardsDir, ensure, LIMIT } from './queue.mjs';
 import { workspace, conflict, scopes, readOnly, channelRoots, key, overlap } from './resources.mjs';
 import { brief, deliveryOf, requested, validateRequest } from './brief.mjs';

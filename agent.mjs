@@ -2,7 +2,7 @@
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
-import { runtime } from './runtime.mjs';
+import { runtime } from './src/runtime.mjs';
 const { preview, endpoint } = runtime();
 
 const help = `QuestBoard · Agent CLI

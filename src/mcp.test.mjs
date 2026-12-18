@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Store } from './store.mjs';
 import { createServer } from './http.mjs';
-import { Center } from './dispatch/center.mjs';
+import { Center } from '../dispatch/center.mjs';
 
-const script = fileURLToPath(new URL('./mcp.mjs', import.meta.url));
+const script = fileURLToPath(new URL('../mcp.mjs', import.meta.url));
 const actor = '外部 Agent';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 const images = [{ name: 'a.png', data: Buffer.from(png, 'base64'), mime: 'image/png' }];

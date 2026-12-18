@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { Store } from './store.mjs';
-import { Center } from './dispatch/center.mjs';
+import { Center } from '../dispatch/center.mjs';
 import { seed } from './sample.mjs';
 import { createServer } from './http.mjs';
 

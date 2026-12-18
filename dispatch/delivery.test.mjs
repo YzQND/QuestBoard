@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { Center } from './center.mjs';
 
 // Only the model is simulated. The scheduler, read tool, SQLite store, file

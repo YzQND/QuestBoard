@@ -7,9 +7,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.mjs';
 import { createServer } from './http.mjs';
-import { Center } from './dispatch/center.mjs';
-import { key } from './dispatch/resources.mjs';
-import { repo } from './dispatch/fixture.mjs';
+import { Center } from '../dispatch/center.mjs';
+import { key } from '../dispatch/resources.mjs';
+import { repo } from '../dispatch/fixture.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const file = 'Source/Camera.cpp';
@@ -84,7 +84,7 @@ export async function demo() {
   }
   const validator = { program: process.execPath, args: [script, '--verify'], minPassed: 2, auto: true };
   const center = new DemoCenter(store, new Map([['offline', offline(game)]]), new Map([[key(game.cwd), validator]]));
-  const server = createServer(store, center, { preview: true, demo: true, guide: join(import.meta.dirname, 'QuestBoardForAgent.md') });
+  const server = createServer(store, center, { preview: true, demo: true, guide: join(import.meta.dirname, '..', 'QuestBoardForAgent.md') });
   const call = (action, body = {}) => center.command('/api/center/' + action, { project, cwd: game.cwd, ...body });
   const close = async () => {
     if (server.listening) await new Promise(resolve => server.close(resolve));

@@ -1,6 +1,6 @@
 # QuestBoard 托管适配器 · Managed adapters
 
-[中文](#中文) · [English](#english) · [examples/adapter.mjs](examples/adapter.mjs) · [runners/example.test.mjs](runners/example.test.mjs)
+[中文](#中文) · [English](#english) · [examples/adapter.mjs](../examples/adapter.mjs) · [runners/example.test.mjs](../runners/example.test.mjs)
 
 ## 中文
 
@@ -44,7 +44,7 @@ npm start
 {"status":"resources","paths":["Source/Camera"],"exclusive":false,"editor":false,"reason":"修改镜头组件"}
 ```
 
-启用 Git 代提交时，`files` 列出本轮所有改动文件的相对路径，包含新增和删除。交付截图用 `images` 列出工作区内相对路径。详见[交付协议](QuestBoardForAgent.md)。
+启用 Git 代提交时，`files` 列出本轮所有改动文件的相对路径，包含新增和删除。交付截图用 `images` 列出工作区内相对路径。详见[交付协议](../QuestBoardForAgent.md)。
 
 `close()` 必须等待子进程、工具和后台写入停止，并能处理启动失败与中断。无法确认停止时抛错。创建驱动前失败要自行清理。只有可公开的错误才能标记 `error.safe = true`，必要时用 `error.pause = true` 暂停该平台。
 
@@ -63,7 +63,7 @@ npm start
 | `limit` | 该平台并发上限，正整数。 |
 | `catalog({ cwd })`、`link(id)` | 可选函数。前者返回如 `{ models: [{ id: 'small' }], defaultModel: 'small' }` 的公开选项，后者只返回经过校验、可公开的会话链接。 |
 
-若平台接受 stdio MCP，可复用 [toolBridge](runners/bridge.mjs)。每轮调用 `await toolBridge(tools, isTurnActive)`，将返回的 `command`、`args`、`env` 仅交给本轮受信任的客户端，结束时 `await bridge.close()`。桥接密钥不可记录或复用。桥接仅传递工单业务信息，不转发文件或终端操作。
+若平台接受 stdio MCP，可复用 [toolBridge](../runners/bridge.mjs)。每轮调用 `await toolBridge(tools, isTurnActive)`，将返回的 `command`、`args`、`env` 仅交给本轮受信任的客户端，结束时 `await bridge.close()`。桥接密钥不可记录或复用。桥接仅传递工单业务信息，不转发文件或终端操作。
 
 ## English
 
@@ -107,7 +107,7 @@ Select the provider in **Dispatch** on a test ticket, specify its resource scope
 {"status":"resources","paths":["Source/Camera"],"exclusive":false,"editor":false,"reason":"Edit camera component"}
 ```
 
-With managed Git commits, list all changed files, including additions and deletions, as relative paths in `files`. Optional `images` hold workspace-relative screenshot paths. See the [delivery protocol](QuestBoardForAgent.md) in Chinese.
+With managed Git commits, list all changed files, including additions and deletions, as relative paths in `files`. Optional `images` hold workspace-relative screenshot paths. See the [delivery protocol](../QuestBoardForAgent.md) in Chinese.
 
 `close()` must wait for subprocesses, tools and background writes to stop, including on failed startup or cancellation. Throw if shutdown cannot be confirmed. Clean up any resources allocated before `create` fails. Set `error.safe = true` only on public messages. Use `error.pause = true` to pause that provider when necessary.
 
@@ -126,4 +126,4 @@ Declare `tools: true`, bind fresh ticket tools each turn and choose one executio
 | `limit` | Positive integer limiting concurrent jobs on this provider. |
 | `catalog({ cwd })`, `link(id)` | Optional functions returning public choices such as `{ models: [{ id: 'small' }], defaultModel: 'small' }` and a validated public session link, respectively. |
 
-For platforms that accept stdio MCP, reuse [toolBridge](runners/bridge.mjs). Call `await toolBridge(tools, isTurnActive)` for each turn. Supply the resulting `command`, `args` and `env` only to the current trusted client and finish with `await bridge.close()`. Never log or reuse the bridge key. The bridge carries ticket information only. It does not forward filesystem or terminal operations.
+For platforms that accept stdio MCP, reuse [toolBridge](../runners/bridge.mjs). Call `await toolBridge(tools, isTurnActive)` for each turn. Supply the resulting `command`, `args` and `env` only to the current trusted client and finish with `await bridge.close()`. Never log or reuse the bridge key. The bridge carries ticket information only. It does not forward filesystem or terminal operations.

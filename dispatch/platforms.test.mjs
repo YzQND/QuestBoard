@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { capabilities, loadExternal, providers, register } from '../runners/index.mjs';
 import { Center } from './center.mjs';
 

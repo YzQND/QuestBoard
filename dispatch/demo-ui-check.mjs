@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { chromium } from 'playwright-core';
-import { demo } from '../demo.mjs';
+import { demo } from '../src/demo.mjs';
 
 const app = await demo();
 let browser, page;

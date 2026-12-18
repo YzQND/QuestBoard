@@ -71,7 +71,7 @@ async function staticFile(res, path, profile) {
   if (!/^\/(?:[\w-]+\/)*[\w.-]+\.[a-z0-9]+$/.test(path)) fail(404, '找不到资源');
   const extension = path.split('.').pop();
   if (!Object.hasOwn(MIME, extension)) fail(404, '找不到资源');
-  const file = path === '/lucide.js' ? './node_modules/lucide/dist/umd/lucide.min.js' : './public' + path;
+  const file = path === '/lucide.js' ? '../node_modules/lucide/dist/umd/lucide.min.js' : '../public' + path;
   try {
     const data = await readFile(new URL(file, import.meta.url));
     if (profile && path === '/index.html') {

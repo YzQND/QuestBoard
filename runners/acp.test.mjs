@@ -299,7 +299,7 @@ else {
 
   test('Center receives a submission after the ACP agent writes its own project file', { timeout: 20000 }, async t => {
     const { Center } = await import('../dispatch/center.mjs');
-    const { Store } = await import('../store.mjs');
+    const { Store } = await import('../src/store.mjs');
     const { register } = await import('./index.mjs');
     const cwd = await mkdtemp(join(tmpdir(), 'questboard-acp-'));
     const registry = new Map();

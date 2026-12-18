@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { check, serveMcp, ToolError } from '../mcp-protocol.mjs';
+import { check, serveMcp, ToolError } from '../src/mcp-protocol.mjs';
 
 const script = fileURLToPath(new URL('./bridge-stdio.mjs', import.meta.url));
 const instructions = 'This ticket is already claimed. Read questboard_read({}) for this turn and ' +

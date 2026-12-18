@@ -1,7 +1,7 @@
 import { constants, lstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
-import { imageFromBytes, maxImageBytes, maxImages } from '../images.mjs';
+import { imageFromBytes, maxImageBytes, maxImages } from '../src/images.mjs';
 import { ensure } from './queue.mjs';
 import { key, scopes } from './resources.mjs';
 

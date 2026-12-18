@@ -3,7 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, sym
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { Center } from './center.mjs';
 
 function fixture(t) {

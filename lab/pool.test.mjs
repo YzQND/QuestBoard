@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { Pool } from './pool.mjs';
 
 test('three tasks overlap but the editor remains exclusive and FIFO', async () => {

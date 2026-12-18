@@ -1,14 +1,14 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { runtime } from './runtime.mjs';
-import { loadValidators } from './dispatch/validator.mjs';
+import { loadValidators } from '../dispatch/validator.mjs';
 import { spawn } from 'node:child_process';
 import { Store } from './store.mjs';
 import { createServer } from './http.mjs';
 import { seed } from './sample.mjs';
-import { detect, findCli } from './runners/detect.mjs';
-import { autoRegister, loadExternal, loadProviders } from './runners/index.mjs';
-import { Center } from './dispatch/center.mjs';
+import { detect, findCli } from '../runners/detect.mjs';
+import { autoRegister, loadExternal, loadProviders } from '../runners/index.mjs';
+import { Center } from '../dispatch/center.mjs';
 
 const profile = runtime();
 const { port, url, dir, preview } = profile;

@@ -4,11 +4,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { acpAdapter } from '../runners/acp.mjs';
 import { claude } from '../runners/claude.mjs';
 import { register } from '../runners/index.mjs';
-import { createServer } from '../http.mjs';
+import { createServer } from '../src/http.mjs';
 import { Center } from './center.mjs';
 
 const store = new Store(':memory:');

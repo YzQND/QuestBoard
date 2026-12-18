@@ -10,7 +10,7 @@ export function seed(store) {
           {
             name: cover + '.webp',
             mime: 'image/webp',
-            data: readFileSync(new URL('./sample/' + cover + '.webp', import.meta.url)),
+            data: readFileSync(new URL('../sample/' + cover + '.webp', import.meta.url)),
           },
         ]
       : [];

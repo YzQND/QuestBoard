@@ -6,11 +6,11 @@ import { runtime } from './runtime.mjs';
 import { Store } from './store.mjs';
 import { createServer } from './http.mjs';
 import { seed } from './sample.mjs';
-import { Center } from './dispatch/center.mjs';
+import { Center } from '../dispatch/center.mjs';
 
 const store = new Store(':memory:');
 seed(store);
-const profile = runtime(import.meta.dirname, {});
+const profile = runtime(undefined, {});
 const server = createServer(store, new Center(store, new Map(), undefined, new Map([['mcp.art', 'Art Agent']])), { guide: profile.guide });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');

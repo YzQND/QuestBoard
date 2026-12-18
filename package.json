@@ -8,13 +8,13 @@
     "node": ">=24"
   },
   "scripts": {
-    "release": "powershell.exe -NoProfile -File ./Release.ps1",
-    "start": "node server.mjs",
+    "release": "powershell.exe -NoProfile -File ./scripts/Release.ps1",
+    "start": "node src/server.mjs",
     "mcp": "node mcp.mjs",
-    "demo": "node demo.mjs --open",
+    "demo": "node src/demo.mjs --open",
     "lab": "node lab/cli.mjs",
-    "test": "node --test *.test.mjs lab/*.test.mjs dispatch/*.test.mjs runners/*.test.mjs",
-    "test:ui": "node ui-check.mjs && node project-ui-check.mjs && node dispatch/ui-check.mjs && node dispatch/workshop-ui-check.mjs && node dispatch/demo-ui-check.mjs"
+    "test": "node --test src/*.test.mjs lab/*.test.mjs dispatch/*.test.mjs runners/*.test.mjs",
+    "test:ui": "node src/ui-check.mjs && node src/project-ui-check.mjs && node dispatch/ui-check.mjs && node dispatch/workshop-ui-check.mjs && node dispatch/demo-ui-check.mjs"
   },
   "dependencies": {
     "lucide": "1.91.0",

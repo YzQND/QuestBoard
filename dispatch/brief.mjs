@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { maxImages } from '../images.mjs';
+import { maxImages } from '../src/images.mjs';
 import { taskPrompt } from '../public/prompt.js';
 import { scopes, readOnly } from './resources.mjs';
 import { ensure } from './queue.mjs';

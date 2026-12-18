@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { Pool } from './pool.mjs';
 
 const titles = ['验证运行中追加指令与跨进程恢复', '验证中断后继续执行', '验证独立会话与结果回填'];

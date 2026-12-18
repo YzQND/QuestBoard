@@ -4,8 +4,8 @@ import { once } from 'node:events';
 import { mkdtempSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../store.mjs';
-import { createServer } from '../http.mjs';
+import { Store } from '../src/store.mjs';
+import { createServer } from '../src/http.mjs';
 import { Center } from './center.mjs';
 
 function setup(t) {

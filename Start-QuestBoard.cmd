@@ -25,9 +25,9 @@ if errorlevel 1 (
   if errorlevel 1 goto fail
 )
 if defined QUESTBOARD_NO_OPEN (
-  node server.mjs
+  node src/server.mjs
 ) else (
-  node server.mjs --open
+  node src/server.mjs --open
 )
 if errorlevel 1 goto fail
 popd

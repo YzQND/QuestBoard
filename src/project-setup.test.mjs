@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Center } from './dispatch/center.mjs';
+import { Center } from '../dispatch/center.mjs';
 import { chooseProjectFolder } from './project-setup.mjs';
 import { Store } from './store.mjs';
 

@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 
 // A local marker keeps the preview separate even when the directory is renamed.
 // Fail on unreadable markers instead of silently opening the regular instance.
-export function runtime(root = import.meta.dirname, env = process.env) {
+export function runtime(root = resolve(import.meta.dirname, '..'), env = process.env) {
   const preview = !!statSync(join(root, '.questboard-preview'), { throwIfNoEntry: false });
   const port = Number(preview ? env.QUESTBOARD_NEXT_PORT || 4327 : env.QUESTBOARD_PORT || 4317);
   if (!Number.isInteger(port) || port < 1 || port > 65535 || (preview && port === 4317)) {

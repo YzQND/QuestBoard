@@ -6,7 +6,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Center } from '../dispatch/center.mjs';
 import examples from '../examples/adapter.mjs';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { providers, register } from './index.mjs';
 
 test('a ticket selects the offline example in a private registry and gets a real review event', async t => {

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Store } from '../store.mjs';
+import { Store } from '../src/store.mjs';
 import { validateRequest } from './brief.mjs';
 import { cleanTaskCache } from './cache.mjs';
 import { Center } from './center.mjs';

@@ -2,10 +2,10 @@ import { execFile } from 'node:child_process';
 import { opendirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
-import { defaultStandardsDir, ensure } from './dispatch/queue.mjs';
-import { workspace } from './dispatch/resources.mjs';
-import { engineName } from './dispatch/engines.mjs';
-import { standardsDirectory } from './dispatch/standards.mjs';
+import { defaultStandardsDir, ensure } from '../dispatch/queue.mjs';
+import { workspace } from '../dispatch/resources.mjs';
+import { engineName } from '../dispatch/engines.mjs';
+import { standardsDirectory } from '../dispatch/standards.mjs';
 
 const run = promisify(execFile);
 const windowsPicker = [

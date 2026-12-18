@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { brief } from './dispatch/brief.mjs';
-import { taskPrompt } from './public/prompt.js';
+import { brief } from '../dispatch/brief.mjs';
+import { taskPrompt } from '../public/prompt.js';
 
 const project = { project: 2, name: '浮岛纪行' };
 
 test('isolated scene art tasks keep the original prompt even after refresh or during repair', () => {
   const store = { projects: () => [{ id: 2, name: '浮岛纪行' }], get: () => ({ category: '场景美术' }) };
   const job = { project: 2, ticket: 28, standards: [{ path: 'docs/standards/场景美术制作标准.md' }] };
-  const guide = fileURLToPath(new URL('./QuestBoardForAgent.md', import.meta.url));
+  const guide = fileURLToPath(new URL('../QuestBoardForAgent.md', import.meta.url));
   const expected = [
     '首先阅读并遵循项目 AGENTS.md 和 ' + guide + '。',
     '本次任务是作为「浮岛纪行」项目（ID 2）的场景美术师，处理 QuestBoard 需求 #028。',
