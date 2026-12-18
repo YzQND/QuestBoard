@@ -2,22 +2,35 @@
 
 <div align="center">
 
-**游戏开发的本地需求看板。给每张卡片选一个 Agent，用实际交付验收。**
+**QuestBoard 是一个面向独立游戏制作人的 AI 游戏开发管理平台。**
 
-**[下载最新版](https://github.com/YzQND/QuestBoard/releases/latest)**　 ·　 [快速开始](#快速开始)　 ·　 [使用手册](docs/guide.md)　 ·　 [English](README.en.md)
+**[快速开始](#快速开始)**　 ·　 [下载最新版](https://github.com/YzQND/QuestBoard/releases/latest)　 ·　 [使用手册](docs/guide.md)　 ·　 [English](README.en.md)
 
 </div>
 
-在同一款游戏里，你可以把角色移动交给 Codex，让 Claude Code 调整镜头，自己验收关卡。每条需求都保留参考图、执行记录、交付截图和历次反馈。
+随着 AI Agent 能力的提升，越来越多的 Agent 平台开始支持多智能体协作（Swarm）。我们已经可以通过一句话描述游戏创意，让 Agent 自主拆解任务、组织协作并完成开发。
+
+然而，游戏开发是一个需要持续决策、反复打磨的过程。当所有开发任务都由 Agent 自主编排时，制作人往往难以掌握具体的开发进度、干预执行过程，也难以追溯每一次设计调整和开发决策。
+
+**QuestBoard 希望让游戏制作人在享受 AI 并行开发效率的同时，始终掌握游戏开发的主导权。**
+
+QuestBoard 借鉴传统游戏项目管理模式，建立以需求为核心的 AI 协作开发流程。制作人和 Agent 均可发布需求，多个 Agent 可以实时接取需求、并行开发并提交成果，由制作人随时介入、调整方向和验收交付。
+
+围绕这一工作模式，QuestBoard 提供了以下核心功能：
+
+- **需求看板** — 统一管理需求、优先级、参考素材和验收标准，完整记录从需求提出到最终验收的全过程。
+- **动态调度** — 根据需求优先级、资源占用和任务依赖协调多个 Agent 并行工作，支持人工分派与自动调度。
+- **多 Agent 平台协作** — 支持 Codex、Claude Code、Google Antigravity 及其他 ACP 兼容平台，在同一项目中为不同需求选择合适的 Agent。
+- **版本管理** — 基于 Git 独立工作区隔离并行开发任务，支持自动合入、冲突协调、版本验证与成果追溯。
+- **多引擎支持** — 支持 Unreal Engine、Unity、Godot 及自定义开发环境，既可以从零创建游戏，也可以接入已有工程。
+
+> **以需求为单位进行项目管理，让平台轻量化，让开发敏捷化**
 
 [![浮岛纪行示例看板，展示待接单、进行中、待验收和已完成的需求](docs/board.png)](docs/board.png)
 
 ## 快速开始
 
-**Windows**　安装 [Node.js 24+](https://nodejs.org/en/download)（含 npm），从 [Releases](https://github.com/YzQND/QuestBoard/releases/latest) 下载 `QuestBoard-*.zip`，解压后双击 **`Start-QuestBoard.cmd`**。首次启动会联网安装依赖，并打开[本机看板](http://127.0.0.1:4317/)。
-
-<details>
-<summary>从源码运行</summary>
+先安装 [Git](https://git-scm.com/downloads) 和 [Node.js 24 或更高版本](https://nodejs.org/en/download)（含 npm），然后在终端运行以下命令。
 
 ```sh
 git clone https://github.com/YzQND/QuestBoard.git
@@ -26,9 +39,7 @@ npm ci --omit=dev
 npm start
 ```
 
-再次启动只需在项目目录运行 `npm start`。按 `Ctrl+C` 停止服务。
-
-</details>
+首次安装依赖需要联网。启动后访问[本机看板](http://127.0.0.1:4317/)。以后在项目目录运行 `npm start` 即可，Windows 用户也可以双击 `Start-QuestBoard.cmd`。按 `Ctrl+C` 停止服务。
 
 > [!TIP]
 > 先打开示例项目「浮岛纪行」，按 <kbd>/</kbd> 搜索「二段跳」。看看一条“手感不对”的反馈如何变成可验证的条件，包括下一帧起跳、离地宽限 100 毫秒、不能无限连跳。试用看板无需安装引擎、Git 或 Agent。

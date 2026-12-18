@@ -2,22 +2,35 @@
 
 <div align="center">
 
-**A local game development board. Choose an agent per ticket and review what ships.**
+**QuestBoard is an AI game development management platform for indie game producers.**
 
-**[Download](https://github.com/YzQND/QuestBoard/releases/latest)**　 ·　 [Quick start](#quick-start)　 ·　 [User guide](docs/guide.en.md)　 ·　 [简体中文](README.md)
+**[Quick start](#quick-start)**　 ·　 [Download latest release](https://github.com/YzQND/QuestBoard/releases/latest)　 ·　 [User guide](docs/guide.en.md)　 ·　 [简体中文](README.md)
 
 </div>
 
-Give player movement to Codex, ask Claude Code to tune the camera and review the level yourself. Each ticket keeps the reference art, work log, delivery screenshots and feedback from every revision together.
+Many AI platforms now support teams of agents working together in a swarm. Describe a game in a single sentence and an agent can break the idea into tasks, coordinate the team and build the game.
+
+Making a game takes constant decisions and refinement. When one agent plans and coordinates all the work, producers can struggle to see how development is progressing, step in while a task is underway or trace the decisions behind a design change.
+
+**QuestBoard keeps producers in control while AI agents work in parallel.**
+
+QuestBoard borrows a familiar practice from game production. Each requirement becomes a ticket. Producers and agents can both create tickets. Multiple agents can pick them up as they arrive, work in parallel and submit results. Producers can step in, change direction and review each delivery.
+
+Five features support this workflow.
+
+- **Ticket board** — Keep priorities, reference material and acceptance criteria together with a record of every revision, from the initial request to final approval.
+- **Dynamic scheduling** — Coordinate agents based on ticket priority, resource availability and task dependencies. Assign work manually or enable automatic scheduling.
+- **Cross-platform collaboration** — Choose Codex, Claude Code, Google Antigravity or another ACP-compatible agent for each ticket in the same project.
+- **Version control** — Isolate parallel work in Git worktrees, merge changes automatically, coordinate conflict resolution, verify revisions and trace each delivery.
+- **Multiple engines** — Start a new game or connect an existing project built with Unreal Engine, Unity, Godot or a custom toolchain.
+
+> **Manage projects one ticket at a time. Keep the platform lightweight and development agile.**
 
 [![Isles Above the Clouds sample board, from open tickets to completed work](docs/board-en.png)](docs/board-en.png)
 
 ## Quick start
 
-**Windows**　Install [Node.js 24+](https://nodejs.org/en/download) with npm. Download `QuestBoard-*.zip` from [Releases](https://github.com/YzQND/QuestBoard/releases/latest), extract it and double-click **`Start-QuestBoard.cmd`**. The first launch downloads dependencies and opens the [local board](http://127.0.0.1:4317/).
-
-<details>
-<summary>Run from source</summary>
+Install [Git](https://git-scm.com/downloads) and [Node.js 24 or later](https://nodejs.org/en/download) with npm, then run these commands in a terminal.
 
 ```sh
 git clone https://github.com/YzQND/QuestBoard.git
@@ -26,9 +39,7 @@ npm ci --omit=dev
 npm start
 ```
 
-For subsequent launches, run `npm start` in the project folder. Press `Ctrl+C` to stop.
-
-</details>
+The first installation requires internet access. Open the [local board](http://127.0.0.1:4317/) after startup. For subsequent launches, run `npm start` in the project folder or double-click `Start-QuestBoard.cmd` on Windows. Press `Ctrl+C` to stop the service.
 
 > [!TIP]
 > Open **Isles Above the Clouds**, press <kbd>/</kbd> and search for **double jump**. See how “the jump feels off” turns into three checks. Jump on the next frame, allow 100 ms of coyote time and prevent unlimited jumps. Explore the sample without Git, a game engine or an agent.
