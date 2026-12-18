@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 232" width="1200" height="232" role="img" aria-label="QuestBoard">
+  <defs>
+    <radialGradient id="sky" cx="83%" cy="78%" r="75%">
+      <stop stop-color="#ffbc98"/><stop offset=".29" stop-color="#ac75cf"/><stop offset=".62" stop-color="#5144ad"/><stop offset="1" stop-color="#191844"/>
+    </radialGradient>
+    <path id="star" fill="#fff8ca" d="M0-8 2-2 8 0 2 2 0 8-2 2-8 0-2-2Z"/>
+    <path id="tree" fill="#202052" d="M0 0h-5v-8h-15l10-16h-6l10-15h-5L0-60l11 21H6l10 15h-6l10 16H5v8Z"/>
+    <g id="tower">
+      <path fill="#383164" d="M-14 0v-61h28V0Z"/>
+      <path fill="#74609b" d="M-14 0v-61h11V0Z"/>
+      <path fill="#211e51" d="M-21-57 0-95l21 38Z"/>
+      <path fill="#6557a1" d="M-21-57 0-95l-5 38Z"/>
+      <path fill="#ffdf90" d="M-9-47h4v11h-4zm12 0h4v11H3z"/>
+    </g>
+  </defs>
+  <rect width="1200" height="232" fill="url(#sky)"/>
+  <circle cx="997" cy="110" r="75" fill="#ffe8b2" opacity=".2"/>
+  <circle cx="997" cy="110" r="61" fill="#fff2c8"/>
+  <g fill="#fff" opacity=".65">
+    <path d="M78 33h3v3h-3zM324 41h3v3h-3zM457 190h4v4h-4zM591 44h4v4h-4zM687 124h3v3h-3zM852 53h3v3h-3zM1101 72h4v4h-4zM723 30h3v3h-3zM1180 104h3v3h-3z"/>
+  </g>
+  <use xlink:href="#star" x="652" y="65"/><use xlink:href="#star" x="781" y="102"/>
+  <use xlink:href="#star" x="1149" y="36"/><use xlink:href="#star" x="242" y="182"/>
+  <path d="M433 232 681 165 710 173 790 130 920 184 1083 119 1149 143 1200 110V232" fill="#6c55a3"/>
+  <path d="M518 232 694 196 746 204 833 172 951 213 1140 160 1200 169V232" fill="#443a85"/>
+  <path d="M506 226q180-21 331-10t363-28v44H506Z" fill="#9c80d6"/>
+  <path d="M540 227q74-12 210-8t450-15v28H540Z" fill="#efb9d1" opacity=".5"/>
+  <g transform="translate(956 149)">
+    <use xlink:href="#tower" transform="translate(-40 0) scale(.72)"/>
+    <use xlink:href="#tower" transform="translate(30 0) scale(.88)"/>
+    <path d="M-40 0v-33h76V0" fill="#282458"/>
+    <use xlink:href="#tower" transform="translate(-6 0) scale(1.2)"/>
+    <path d="M-6-109v-25" stroke="#292058" stroke-width="3"/>
+    <path d="M-5-134h34l-9 7 9 6H-5Z" fill="#ff806c"/>
+    <path d="M-14 0v-14a8 8 0 0 1 16 0V0" fill="#ffdf95"/>
+    <use xlink:href="#tree" transform="translate(-69 1) scale(.62)"/>
+    <use xlink:href="#tree" transform="translate(58 1) scale(.8)"/>
+    <path d="M-99 0H94L79 17H65L47 48H34L9 72-19 45H-36L-53 29H-75Z" fill="#24204f"/>
+    <path d="M-99 0H94L80 9H29L16 16H-46L-60 9H-86Z" fill="#575199"/>
+    <path d="M-102-2H94v6h-196Z" fill="#74dfcf"/>
+    <path d="M-52 2h13v49h-4v13h-5V35h-4Z" fill="#99ece4"/>
+  </g>
+  <path d="M680 148h68l-10 12h-9l-13 17-19-16h-10Z" fill="#342965"/>
+  <use xlink:href="#tree" transform="translate(705 148) scale(.55)"/>
+  <use xlink:href="#tree" transform="translate(723 148) scale(.36)"/>
+  <path d="M740 132q89-57 150 9" stroke="#fff4bc" stroke-width="3" stroke-dasharray="4 9" fill="none"/>
+  <path d="M0 201 131 232H0ZM1051 232l149-54v54Z" fill="#19183d"/>
+  <use xlink:href="#tree" transform="translate(1175 197) scale(1.6)"/>
+  <use xlink:href="#tree" transform="translate(1135 208) scale(1.1)"/>
+  <use xlink:href="#tree" transform="translate(1096 218) scale(.7)"/>
+  <g transform="translate(66 68) scale(2.6)">
+    <rect width="36" height="36" rx="10" fill="#6355e9"/>
+    <path fill="white" fill-rule="evenodd" d="M10 7h3v3h-3zm13 0h3v3h-3zM13 10h10v3h4v3h3v9h-4v-4h-2v5h-4v-3h-4v3h-4v-5h-2v4H6v-9h3v-3h4zm0 5v4h3v-4zm7 0v4h3v-4z"/>
+  </g>
+  <text x="183" y="143" font-family="Segoe UI,Arial,Helvetica,sans-serif" font-weight="700" font-size="78" letter-spacing="-3" fill="#fff">QuestBoard</text>
+</svg>

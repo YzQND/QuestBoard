@@ -1,59 +1,66 @@
+![QuestBoard](docs/questboard.svg)
+
 <div align="center">
 
-<img src="public/mark.svg" width="64" height="64" alt="">
+**游戏开发的本地需求看板。给每张卡片选一个 Agent，用实际交付验收。**
 
-# QuestBoard
-
-**你和编程 Agent 共用的本地游戏开发看板。**
-
-**简体中文** · [English](README.en.md)
-
-[![Download](https://img.shields.io/github/v/release/YzQND/QuestBoard?label=%E4%B8%8B%E8%BD%BD&color=6355e9&style=flat-square)](https://github.com/YzQND/QuestBoard/releases/latest)
-[![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-398459?style=flat-square)](https://nodejs.org/en/download)
-[![MIT](https://img.shields.io/badge/License-MIT-53637d?style=flat-square)](LICENSE)
-
-[快速开始](#快速开始)　·　[使用手册](docs/guide.md)　·　[配置 Agent](docs/RUNNERS.md#中文)　·　[反馈问题](https://github.com/YzQND/QuestBoard/issues)
+**[下载最新版](https://github.com/YzQND/QuestBoard/releases/latest)**　 ·　 [快速开始](#快速开始)　 ·　 [使用手册](docs/guide.md)　 ·　 [English](README.en.md)
 
 </div>
 
-![QuestBoard 示例项目的需求卡片与开发进度](docs/board.png)
+在同一款游戏里，你可以把角色移动交给 Codex，让 Claude Code 调整镜头，自己验收关卡。每条需求都保留参考图、执行记录、交付截图和历次反馈。
+
+[![浮岛纪行示例看板，展示待接单、进行中、待验收和已完成的需求](docs/board.png)](docs/board.png)
 
 ## 快速开始
 
-1. 安装 [Node.js 24 或更高版本](https://nodejs.org/en/download)，保留 npm 和 PATH 选项。
-2. [下载最新发布版](https://github.com/YzQND/QuestBoard/releases/latest)，解压附件中的 `QuestBoard-*.zip` 到可写目录。
-3. Windows 双击 **`Start-QuestBoard.cmd`**。首次启动会联网安装依赖，随后浏览器打开[本机看板](http://127.0.0.1:4317/)。
-
-先在示例项目中试用。基础看板无需 Git、游戏引擎或 Agent。保持启动窗口运行，按 `Ctrl+C` 停止服务。
+**Windows**　安装 [Node.js 24+](https://nodejs.org/en/download)（含 npm），从 [Releases](https://github.com/YzQND/QuestBoard/releases/latest) 下载 `QuestBoard-*.zip`，解压后双击 **`Start-QuestBoard.cmd`**。首次启动会联网安装依赖，并打开[本机看板](http://127.0.0.1:4317/)。
 
 <details>
-<summary>从源码启动</summary>
-
-在项目根目录运行以下命令。下次启动只需 `npm start`。
+<summary>从源码运行</summary>
 
 ```sh
+git clone https://github.com/YzQND/QuestBoard.git
+cd QuestBoard
 npm ci --omit=dev
 npm start
 ```
 
+再次启动只需在项目目录运行 `npm start`。按 `Ctrl+C` 停止服务。
+
 </details>
 
-## 从一张需求到验收
+> [!TIP]
+> 先打开示例项目「浮岛纪行」，按 <kbd>/</kbd> 搜索「二段跳」。看看一条“手感不对”的反馈如何变成可验证的条件，包括下一帧起跳、离地宽限 100 毫秒、不能无限连跳。试用看板无需安装引擎、Git 或 Agent。
 
-> **调整悬崖边的跟随镜头**<br>
-> 角色靠近悬崖时拉远镜头，让玩家看到下一个落点。离开边缘后恢复原距离。交付两张同一位置的前后对比图。
+## 用在自己的游戏里
 
-| 步骤 | 在看板里做什么 |
-| --- | --- |
-| **接入工程** | 点左上角项目名 → 新建项目。选择已有目录，或填写名称、引擎和游戏类型生成初始化需求。 |
-| **分派需求** | 添加参考图和验收条件。自己接单，或选择 Codex、Claude Code、Google Antigravity 等平台，确认权限并开启调度。 |
-| **验收成果** | 对照截图检查落点和镜头距离。需要调整时直接在原卡片上退回，保留每轮反馈。 |
+### 1. 选择工程
 
-引擎按项目设置，Agent 按需求选择。数据保存在本机。仅绑定可信工程，真实分派可能修改文件并消耗账户额度。
+点击左上角项目名 → **新建项目**。已有工程直接选文件夹。新游戏只需填写名称、引擎和类型，看板会生成一条初始化需求，交给 Agent 搭建首个可玩场景。
 
-## 进一步了解
+<details>
+<summary>查看新建项目表单</summary>
 
-- [接入 Unreal Engine、Unity 或 Godot](docs/guide.md#开发引擎与-agent-平台) · [新建项目](docs/guide.md#新建或接入项目)
-- [配置 Agent 和 ACP](docs/RUNNERS.md#中文) · [外部 MCP 接入](docs/MCP.md#中文) · [工作 Agent 手册](QuestBoardForAgent.md)
-- [用离线演示体验 Git 并行开发](docs/PARALLEL.md#先在离线环境体验) · [数据存储与预览模式](docs/guide.md#数据与配置)
-- [开发与测试](docs/guide.md#开发与测试) · [编写第三方适配器](docs/ADAPTERS.md#中文) · [MIT 许可证](LICENSE)
+![项目名称、引擎、类型和可选的玩法描述](docs/project.png)
+
+</details>
+
+### 2. 按需求选择 Agent
+
+先在本机安装并登录要用的 CLI，再重启看板。在 **Agent 控制中心 → 执行设置** 绑定可信工程，按 <kbd>N</kbd> 新建需求，写下验收标准并粘贴参考图。
+
+- **引擎跟随项目**　支持 Unreal Engine、Unity、Godot 和自定义引擎。编译、运行编辑器和实机验证由接单 Agent 完成。
+- **平台跟随需求**　点击 **分派任务**，选择 Codex、Claude Code 或 Google Antigravity（ACP）。核对权限和所有项目的队列，再点 **开启调度**。
+
+### 3. 对照交付验收
+
+在原卡片查看截图和验证记录。需要返工时点 **退回修改**，附上本轮反馈。多人并行开发时，可以用 Git 独立工作区隔离改动，合入后再验收游戏效果。
+
+> [!NOTE]
+> 想先看两个 Agent 改到同一行代码会怎样？安装 Git 和项目依赖后，在根目录运行 `npm run demo`。[离线演示](docs/PARALLEL.md#先在离线环境体验)使用临时仓库和模拟 Agent，不消耗模型额度。
+
+---
+
+**使用**　[配置 Agent](docs/RUNNERS.md#中文) · [并行开发](docs/PARALLEL.md) · [数据与配置](docs/guide.md#数据与配置) · [反馈问题](https://github.com/YzQND/QuestBoard/issues)<br>
+**开发**　[测试与打包](docs/guide.md#开发与测试) · [MCP](docs/MCP.md#中文) · [适配器开发](docs/ADAPTERS.md#中文) · [Agent 手册](QuestBoardForAgent.md) · [MIT](LICENSE)
