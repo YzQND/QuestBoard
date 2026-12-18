@@ -1,6 +1,11 @@
-<svg width="36" height="36" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg">
-<rect width="36" height="36" rx="10" fill="#6355e9"/>
-<path fill="#fff" fill-rule="evenodd" d="M10 4h5v2h2v5h2V6h2V4h5v2h2v11h1v8h-2v3h-3v2h-3v1h-6v-1h-3v-2H9v-3H7v-8h1V6h2Z
-M11 7h3v5h-2v2h-1ZM22 7h3v7h-1v-2h-2Z
-M15 14h6v1h2v2h2v2h1v5h-2v2h-3v2h-6v-2h-3v-2h-2v-5h1v-2h2v-2h2Z"/>
+<svg width="36" height="36" viewBox="0 0 72 72" xmlns="http://www.w3.org/2000/svg">
+<rect width="72" height="72" rx="20" fill="#6355e9"/>
+<g id="pika-ear">
+  <path fill="#fff" d="M19 6h9v2h3v3h2v4h1v15H21v12h-9V15h1v-4h2V8h4Z"/>
+  <path fill="#6355e9" d="M20 11h7v2h2v14h-5v4h-4v4h-3V15h1v-2h2Z"/>
+  <path fill="#d9d4ff" d="M22 16h3v2h1v13h-6V19h2Z"/>
+</g>
+<use xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#pika-ear" transform="translate(72 0) scale(-1 1)"/>
+<path fill="#fff" d="M30 24h12v2h6v2h4v3h3v4h3v5h2v12h-2v4h-3v3h-4v3h-5v2h-5v1H31v-1h-5v-2h-5v-3h-4v-3h-3v-4h-2V40h2v-5h3v-4h3v-3h4v-2h6Z"/>
+<path fill="#6355e9" d="M30 29h12v2h5v2h3v3h3v5h2v10h-2v3h-3v3h-5v2h-5v1h-8v-1h-5v-2h-5v-3h-3v-3h-2V41h2v-5h3v-3h3v-2h5Z"/>
 </svg>
