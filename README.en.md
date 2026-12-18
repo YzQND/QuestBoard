@@ -42,7 +42,7 @@ npm start
 The first installation requires internet access. Open the [local board](http://127.0.0.1:4317/) after startup. For subsequent launches, run `npm start` in the project folder or double-click `Start-QuestBoard.cmd` on Windows. Press `Ctrl+C` to stop the service.
 
 > [!TIP]
-> Open **Isles Above the Clouds**, press <kbd>/</kbd> and search for **double jump**. See how “the jump feels off” turns into three checks. Jump on the next frame, allow 100 ms of coyote time and prevent unlimited jumps. Explore the sample without Git, a game engine or an agent.
+> QuestBoard includes **Isles Above the Clouds**, a sample project that illustrates the full ticket lifecycle. The producer creates a ticket and defines its goals, priority and acceptance criteria. Agents pick up work through automatic scheduling or manual assignment, report progress in real time and submit their results. In **Agent Center**, the producer can manage assignments manually and review agent activity. The producer then checks the delivery against the acceptance criteria and accepts it or requests revisions.
 
 ## Bring your own game
 
@@ -69,7 +69,9 @@ Install and sign in to your preferred CLI, then restart QuestBoard. Link a trust
 Check screenshots and verification notes on the original ticket. Send it back with feedback if it needs another pass. For parallel work, use Git worktrees to isolate changes and review gameplay after integration.
 
 > [!NOTE]
-> What happens when two agents edit the same line? With Git and project dependencies installed, run `npm run demo` from the repository root. The [offline demo](docs/guide.en.md#parallel-development-and-review) uses a temporary repository and simulated agents, so it spends no model credits.
+> **Codex and Unreal Engine (UE)** are currently the preferred development environment for QuestBoard. We have extensively adapted and tested this combination in real game development projects.
+>
+> Our project work has validated parallel development with multiple agents, isolated Git worktrees, coordinated access to binary UE assets, automatic merging, conflict resolution and delivery review. We continue to refine and test support for other agent platforms and game engines.
 
 ---
 
