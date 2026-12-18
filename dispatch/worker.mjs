@@ -20,7 +20,7 @@ if (!isMainThread && workerData?.questboard) {
       : await ops[command](payload);
     parentPort.postMessage({ value });
   } catch (e) {
-    parentPort.postMessage({ failed: true, status: e.status || 409,
+    parentPort.postMessage({ failed: true, recovery: e.recovery, status: e.status || 409,
       message: e.status || e.safe ? e.message : '工作区异常，请检查路径、权限和 Git 状态' });
   }
 }
@@ -35,7 +35,7 @@ export function work(command, payload, confirm) {
         worker.postMessage(approved);
         return;
       }
-      if (r.failed) reject(Object.assign(new Error(r.message), { status: r.status, safe: true }));
+      if (r.failed) reject(Object.assign(new Error(r.message), { status: r.status, recovery: r.recovery, safe: true }));
       else resolve(r.value);
     });
     worker.once('error', reject);

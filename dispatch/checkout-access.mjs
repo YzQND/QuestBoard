@@ -45,5 +45,6 @@ export function checkCheckoutAccess(cwd, paths, { exclusive = false, engineProfi
   const hint = codes.some(code => code === '32' || code === '33')
     ? (legacyChannel({ engineProfile }) ? '请关闭打开正式工程的 UE 或其他占用程序' : '请关闭打开正式工程的编辑器或其他占用程序')
     : '请检查文件是否只读、已移动或缺少权限';
-  refuse('合入前检查未通过，无法替换 ' + names + '。本次未写入。' + hint + '，再点「重试合入」。');
+  refuse('合入前检查未通过，无法替换 ' + names + '。本次未写入。' + hint + '，再点「重试合入」。',
+    codes.every(code => ['0', '32', '33'].includes(code)) ? 'retry' : undefined);
 }

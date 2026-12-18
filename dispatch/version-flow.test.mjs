@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
@@ -96,6 +96,108 @@ async function setup(t, { automatic = false } = {}) {
   return { ...r, get store() { return store; }, project, get center() { return center; },
     dispatch, create, wait, list, item, op, approve, call, save, turns, validators, restart };
 }
+
+test('an external commit revives a legacy Git status block without manual retry', async t => {
+  const q = await setup(t);
+  const file = 'Source/B.cpp', id = q.create('恢复旧版阻塞');
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'delivery', turn.cwd);
+  turn.send(review(file));
+  const pending = await q.wait(id, 'ready');
+  q.store.control((store, tx) => store.versions.edit(store.versions.get(pending.job), 'blocked',
+    { reason: 'Git status 失败，请检查身份配置、文件权限和仓库状态' }, tx.now));
+  q.write('notes.md', 'external');
+  q.git('commit', '-am', 'external');
+  const target = q.git('rev-parse', 'HEAD');
+  q.validators.clear();
+  await q.restart();
+  await q.call('start');
+  const done = await q.wait(id, 'merged');
+  assert.equal(done.evidence.target, target);
+  assert.equal(done.tip, pending.tip);
+  assert.equal(q.read(file), 'delivery');
+});
+
+test('automatic verification rebuilds after an external main advance without reassigning the ticket', async t => {
+  const q = await setup(t);
+  const file = 'Source/B.cpp', id = q.create('主线前进');
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'delivery', turn.cwd);
+  turn.send(review(file));
+  const pending = await q.wait(id, 'ready');
+  q.write('notes.md', 'external');
+  q.git('commit', '-am', 'external');
+  const target = q.git('rev-parse', 'HEAD');
+  q.validators.clear();
+  q.center.pump();
+  const done = await q.wait(id, 'merged');
+  assert.equal(done.tip, pending.tip);
+  assert.equal(done.evidence.target, target);
+  assert.notEqual(done.evidence.candidate, pending.plan.candidate);
+  assert.equal(q.read('notes.md'), 'external');
+  assert.equal(q.read(file), 'delivery');
+});
+
+test('a temporary index lock backs off, preserves evidence and publishes once after unlock', async t => {
+  const q = await setup(t);
+  const file = 'Source/B.cpp', id = q.create('短暂占用');
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'delivery', turn.cwd);
+  turn.send(review(file));
+  const pending = await q.wait(id, 'ready');
+  q.write('.git/index.lock', 'producer');
+  q.validators.clear();
+  q.center.pump();
+  let waiting;
+  for (let i = 0; i < 600; i++) {
+    waiting = await q.item(id);
+    if (waiting?.reason?.includes('自动重试合入')) break;
+    await sleep(100);
+  }
+  assert.match(waiting.reason, /自动重试合入/);
+  assert.equal(q.read('.git/index.lock'), 'producer');
+  assert.equal(q.git('rev-parse', 'HEAD'), pending.plan.target);
+  unlinkSync(join(q.cwd, '.git/index.lock'));
+  const done = await q.wait(id, 'merged');
+  assert.deepEqual(done.evidence, waiting.evidence);
+  assert.equal(q.store.get(id).events.filter(e => e.action === 'merge').length, 1);
+});
+
+test('persistent lock reaches the retry limit without modifying the main checkout', async t => {
+  const q = await setup(t);
+  const file = 'Source/B.cpp', id = q.create('持续占用');
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'delivery', turn.cwd);
+  turn.send(review(file));
+  const pending = await q.wait(id, 'ready');
+  q.write('.git/index.lock', 'producer');
+  q.validators.clear();
+  for (const [index, seconds] of [5, 15, 45, 0].entries()) {
+    q.center.pump();
+    let row;
+    for (let i = 0; i < 600; i++) {
+      row = q.store.control(s => s.versions.get(pending.job));
+      if (row.state === 'passed' && (row.retryAt || row.manualOnly)) break;
+      await sleep(100);
+    }
+    assert.equal(row.gitAttempts, Math.min(index + 1, 3));
+    if (seconds) {
+      assert.equal(row.retryAt - row.updated, seconds * 1000);
+      // Advance only this synthetic delivery's deadline.
+      q.store.control((s, tx) => s.versions.edit(row, 'passed', { retryAt: tx.now - 1 }, tx.now));
+    } else {
+      assert.equal(row.manualOnly, true);
+      assert.match(row.reason, /已自动重试 3 次/);
+    }
+  }
+  assert.equal(q.read('.git/index.lock'), 'producer');
+  assert.equal(q.git('rev-parse', 'HEAD'), pending.plan.target);
+  assert.equal(q.read(file), 'base\n');
+});
 
 test('ordinary delivery checks a real checkout, merges without a click, then waits for producer acceptance', async t => {
   const q = await setup(t, { automatic: true });

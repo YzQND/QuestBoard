@@ -100,8 +100,9 @@ export class Versions {
       WHERE json_extract(data,'$.task.path')=? AND state IN ${closed}`).run(now, now, path);
   }
 
-  next() {
-    return decode(this.db.prepare("SELECT * FROM versions WHERE state='waiting' ORDER BY updated,job LIMIT 1").get());
+  next(now = Date.now()) {
+    return decode(this.db.prepare(`SELECT * FROM versions WHERE state='waiting'
+      AND COALESCE(json_extract(data,'$.retryAt'),0)<=? ORDER BY updated,job LIMIT 1`).get(now));
   }
 
   pendingCaches() {

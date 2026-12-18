@@ -4,7 +4,21 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { beginGit, commitGit } from './git.mjs';
+import { beginGit, commitGit, gitFailure } from './git.mjs';
+
+test('Git diagnostics distinguish transient failures and keep private stderr out of the board', () => {
+  const failure = (code, stderr = '') => gitFailure('status', { error: { code }, status: 128, stderr }, 60000);
+  assert.match(failure('ETIMEDOUT').message, /status.*ETIMEDOUT.*60/);
+  assert.equal(failure('ETIMEDOUT').recovery, 'retry');
+  const locked = failure(null, "fatal: Unable to create 'private/index.lock': File exists.");
+  assert.equal(locked.recovery, 'retry');
+  assert.doesNotMatch(locked.message, /private/);
+  for (const e of [failure('ENOBUFS'), failure(null, 'fatal: index file corrupt'),
+    failure('EACCES'), failure(null, 'fatal: private data')]) {
+    assert.equal(e.recovery, undefined);
+    assert.doesNotMatch(e.message, /private/);
+  }
+});
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'qb-commit-'));

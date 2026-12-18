@@ -243,9 +243,26 @@ function checkoutState(path, cwd, expected) {
   return git;
 }
 
+export function advancedTarget({ cwd, task, plan }) {
+  const git = mainRepo(cwd);
+  if (refOf(git) !== task.targetBranch) return;
+  const head = headOf(git);
+  if (head === plan.target || head === plan.candidate) return;
+  git(['merge-base', '--is-ancestor', oid(plan.target), head], undefined, undefined, true);
+  return git.lastStatus === 0 ? head : undefined;
+}
+
+function checkTarget(git, head, target) {
+  if (head === target) return;
+  // Rebuild only on the original branch moving forward. Never follow a reset.
+  git(['merge-base', '--is-ancestor', oid(target), oid(head)], undefined, undefined, true);
+  check(git.lastStatus === 0, '主线已变化，历史已改写，请核对目标分支');
+  refuse('主线已变化，请重新组合并验证', 'retarget');
+}
+
 function assertTarget(git, task, target) {
-  check(headOf(git) === oid(target) && refOf(git) === task.targetBranch,
-    '主线已变化，请重新组合并验证');
+  check(refOf(git) === task.targetBranch, '正式工程分支已切换');
+  checkTarget(git, headOf(git), target);
 }
 
 export function loadVerification({ cwd, space, task, plan }) {
@@ -280,7 +297,7 @@ export function publish({ cwd, task, plan, evidence, engineProfile }) {
   // If the process stopped after fast-forward but before SQLite persisted the
   // receipt, retrying the same approved candidate only reconciles that receipt.
   if (state.head === candidate) return candidate;
-  check(state.head === target, '主线已变化，请重新组合并验证');
+  checkTarget(git, state.head, target);
   const existing = [];
   for (const { file, added } of plainChanges(git, target, candidate)) {
     manifest(cwd, [file]);
@@ -291,13 +308,13 @@ export function publish({ cwd, task, plan, evidence, engineProfile }) {
   // Check every replacement and deletion before Git can write the first file.
   checkCheckoutAccess(cwd, existing, { engineProfile });
   const locks = ['index.lock', 'HEAD.lock', 'refs/heads/' + state.branch + '.lock'];
-  check(!locks.some(file => existsSync(join(git.dir, file))), 'Git 仓库正被占用，请等待其他 Git 操作结束后重试');
+  if (locks.some(file => existsSync(join(git.dir, file)))) refuse('Git 仓库正被占用，请等待其他 Git 操作结束后重试', 'retry');
   assertTarget(git, task, target);
-  let failed = false;
+  let failed;
   try {
     git(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--no-edit', candidate], undefined, undefined, false, 900000);
-  } catch {
-    failed = true;
+  } catch (error) {
+    failed = error;
   }
 
   // Another process can still reopen a file after the probe. Never reset the
@@ -307,6 +324,7 @@ export function publish({ cwd, task, plan, evidence, engineProfile }) {
     refuse('合入后检查发现正式工程有 ' + (after.dirty.length + after.ignored.length) +
       ' 处本地变更或索引异常，可能已写入部分文件。请先与候选 ' + candidate.slice(0, 10) + ' 核对，勿直接提交或丢弃。');
   }
+  if (failed && after.head === target && after.branch === task.targetBranch) throw failed;
   check(after.head === candidate && after.branch === task.targetBranch, failed
     ? 'Git 快进合入失败，请检查正式工程的文件占用、写入权限、磁盘空间和分支状态。'
     : '正式分支或提交号未能确认，需人工检查');

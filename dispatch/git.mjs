@@ -10,8 +10,31 @@ export const records = text => text.split('\0').filter(Boolean);
 const stateFiles = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD',
   'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_LOG'];
 
-export function refuse(message) {
-  throw Object.assign(new Error(message), { safe: true, status: 409 });
+// Report stable diagnostics, never raw stderr (paths, URLs, credentials or file contents).
+export function gitFailure(command, result, timeout) {
+  const code = result.error?.code || result.signal || 'exit ' + result.status;
+  const detail = String(result.stderr ?? '').slice(-8192);
+  const rules = [
+    [code === 'ETIMEDOUT', '执行超时（' + timeout / 1000 + ' 秒）', 'retry'],
+    [code === 'ENOBUFS', '输出超过 32 MiB 上限，请检查未跟踪文件和忽略规则'],
+    [code === 'ENOENT', '找不到 Git 程序或工作目录'],
+    [/no space left|disk full/i.test(detail), '磁盘空间不足'],
+    [/index file corrupt|bad object|corrupt|not a git repository/i.test(detail), '仓库、索引或 Git 对象异常'],
+    [/dubious ownership/i.test(detail), '仓库所有权与运行账户不一致'],
+    [/identity unknown|auto-detect email/i.test(detail), '请检查 Git 用户名与邮箱'],
+    [/\.lock['": ]+.*(?:file exists|already exists)|another git process|sharing violation|resource busy|used by another process|temporarily unavailable/i.test(detail)
+      || ['EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE'].includes(code), '仓库或文件暂时被占用', 'retry'],
+    [/permission denied|access is denied/i.test(detail) || ['EACCES', 'EPERM'].includes(code), '文件访问被拒绝，请检查权限或占用'],
+    [/filename too long/i.test(detail), '文件路径过长'],
+    [true, '请检查仓库状态与文件权限'],
+  ];
+  const [, message, recovery] = rules.find(([match]) => match);
+  return Object.assign(new Error('Git ' + command + ' 失败（' + code + '）：' + message),
+    { safe: true, status: 409, recovery });
+}
+
+export function refuse(message, recovery) {
+  throw Object.assign(new Error(message), { safe: true, status: 409, recovery });
 }
 
 // Git runs in the trusted host. Do not inherit alternate repositories or execute
@@ -56,7 +79,7 @@ export function repository(cwd, origin) {
       encoding: 'utf8', windowsHide: true, input, timeout, maxBuffer: 32 * 1024 * 1024,
     });
     if (r.error || (r.status !== 0 && !(allowOne && r.status === 1))) {
-      refuse(`Git ${args[0]} 失败，请检查身份配置、文件权限和仓库状态`);
+      throw gitFailure(args[0], r, timeout);
     }
     git.lastStatus = r.status;
     return r.stdout;

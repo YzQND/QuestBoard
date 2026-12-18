@@ -54,17 +54,45 @@ function cacheReceipt(q, tx, v, result) {
   receipt(q, tx, v, message, false);
 }
 
+// Persist backoff in the delivery, not in a timer holding the editor lane.
+// Keep approval only for a publish retry against the exact same target.
+function recoverGit(q, tx, v, error) {
+  if (v.interrupted || v.manualOnly || !['retry', 'retarget'].includes(error.recovery)) return false;
+  const moved = error.recovery === 'retarget';
+  const attempt = (v.gitAttempts ?? 0) + 1;
+  const delay = [5, 15, 45][attempt - 1];
+  if (!delay) return false;
+  const publish = !moved && v.state === 'publishing';
+  const reason = errorText(error) + '。' + delay + ' 秒后自动' +
+    (publish ? '重试合入' : '重新组合并验证') + '（' + attempt + '/3）';
+  q.versions.edit(v, publish ? 'passed' : 'waiting', {
+    ...(publish ? {} : { plan: null, evidence: null, scopeReview: null, verifyPath: null }),
+    gitAttempts: attempt, retryAt: tx.now + delay * 1000, reason,
+  }, tx.now);
+  receipt(q, tx, v, reason);
+  return true;
+}
+
+function failureReason(v, error) {
+  return errorText(error) + (error.recovery && v.gitAttempts >= 3 ? '。已自动重试 3 次，请检查后重试' : '');
+}
+
 // A known advance through this board invalidates pending combinations. Keep
 // the old receipt in the job log, but never carry approval across targets.
 // An active verifier stays mounted until its owner confirms it has stopped.
-function retarget(q, tx, project, head) {
+const legacyStatus = 'Git status 失败，请检查身份配置、文件权限和仓库状态';
+function retarget(q, tx, project, head, onlyJob) {
   for (const v of q.versions.list(project)) {
-    if (!['preparing', 'ready', 'attention', 'passed'].includes(v.state) || v.plan?.target === head) continue;
+    if (onlyJob && v.job !== onlyJob) continue;
+    const recoverable = v.state === 'blocked' && (v.gitBlocked ||
+      v.reason === legacyStatus);
+    if ((!recoverable && !['preparing', 'ready', 'attention', 'passed'].includes(v.state)) ||
+        v.plan?.target === head || v.interrupted) continue;
     const reason = '主线已更新，等待重新组合并验证 ' + head;
     // A producer commit can resolve a dirty checkout. A new combination has
     // its own checks. Respect explicit releases and interrupted operations.
     const manualOnly = !!(v.interrupted || (v.manualOnly && v.state !== 'passed'));
-    q.versions.edit(v, 'waiting', { plan: null, evidence: null, verifyPath: null, manualOnly, reason }, tx.now);
+    q.versions.edit(v, 'waiting', { plan: null, evidence: null, verifyPath: null, scopeReview: null, gitAttempts: 0, retryAt: null, gitBlocked: false, manualOnly, reason }, tx.now);
     receipt(q, tx, v, reason);
   }
 }
@@ -112,7 +140,7 @@ function beginPublish(q, tx, v) {
   ensure(!q.has(v.ticket) && tx.detail(v.ticket).status === 'review', '交付状态已改变');
   ensure(canUseChannel(q, v.project, { publishing: true }), `请等待 ${channelLabel(v)}或手动接单结束`);
   if (v.repair) ensure(q.versions.repairSource(v.ticket)?.job === v.repair.job, '合并需求原始版本已变化');
-  return q.versions.edit(v, 'publishing', { reason: '' }, tx.now);
+  return q.versions.edit(v, 'publishing', { reason: '', retryAt: null }, tx.now);
 }
 
 export class Workshop {
@@ -187,10 +215,11 @@ export class Workshop {
   pump() {
     if (this.center.paused || this.center.closing || this.planning) return;
     const task = this.store.control((q, tx) => {
-      const next = q.versions.next();
-      if (next) return q.versions.edit(next, 'preparing', {}, tx.now);
+      const next = q.versions.next(tx.now);
+      if (next) return q.versions.edit(next, 'preparing', { retryAt: null }, tx.now);
     });
     if (!task) {
+      this.checkAdvances();
       this.autoIntegrate();
       this.cleanAccepted();
       return;
@@ -200,6 +229,32 @@ export class Workshop {
       this.planning = false;
       if (!this.center.closing) this.pump();
     }));
+  }
+
+  // External Git commits have no board event. Only probe deliveries stopped
+  // by an old status failure, exhausted transient errors or a dirty checkout.
+  checkAdvances() {
+    if (this.probing || Date.now() < this.nextProbe) return;
+    this.nextProbe = Date.now() + 30000;
+    const rows = this.store.control(q => q.db.prepare(
+      "SELECT job FROM versions WHERE state IN ('blocked','passed')"
+    ).all().map(({ job }) => q.versions.get(job)).filter(v =>
+      v.plan?.target && !v.interrupted && this.automatic(v.cwd) &&
+      (v.gitBlocked || v.reason === legacyStatus || v.reason?.startsWith('正式工程有本地改动'))));
+    if (!rows.length) return;
+    this.probing = true;
+    this.track((async () => {
+      for (const row of rows) {
+        if (this.center.paused || this.center.closing) break;
+        const advanced = await work('advancedTarget', row).catch(() => false);
+        if (!advanced || this.center.paused || this.center.closing) continue;
+        this.store.control((q, tx) => {
+          if (q.versions.get(row.job)?.updated === row.updated)
+            retarget(q, tx, row.project, advanced, row.job);
+        });
+      }
+    })().catch(() => this.center.pause('更新主线状态失败，请检查数据库'))
+      .finally(() => { this.probing = false; }));
   }
 
   cacheBusy(q, project) {
@@ -244,8 +299,9 @@ export class Workshop {
     } catch (error) {
       this.store.control((q, tx) => {
         if (q.versions.get(v.job)?.updated !== v.updated) return;
-        const reason = errorText(error);
-        q.versions.edit(v, 'blocked', { reason }, tx.now);
+        if (recoverGit(q, tx, v, error)) return;
+        const reason = failureReason(v, error);
+        q.versions.edit(v, 'blocked', { reason, gitBlocked: !!error.recovery }, tx.now);
         receipt(q, tx, v, reason);
       });
       return;
@@ -280,7 +336,7 @@ export class Workshop {
         ORDER BY state='passed' DESC,updated,job`).all();
       for (const { job } of ready) {
         const v = q.versions.get(job);
-        if (v.manualOnly || v.interrupted || v.reason || !this.automatic(v.cwd) ||
+        if (v.manualOnly || v.interrupted || (v.retryAt ? v.retryAt > tx.now : v.reason) || !this.automatic(v.cwd) ||
             this.active(v.project) || !canUseChannel(q, v.project, { stopped: this.center.stopped })) continue;
         const config = q.settings(v.project);
         if (!config?.isolated || config.cwd !== v.cwd || q.versions.mode(v.project) !== v.space) continue;
@@ -290,7 +346,7 @@ export class Workshop {
     });
     if (!next) return;
     this.integrating = true;
-    const run = next.state === 'publishing' ? this.publish(next, 'QuestBoard') : this.load(next, true);
+    const run = next.state === 'publishing' ? this.publish(next, 'QuestBoard', true) : this.load(next, true);
     this.track(run.catch(() => {
       // Normal failures have already recorded a reason and stopped this item.
       // A failed state write must not start an unbounded retry loop.
@@ -452,7 +508,8 @@ export class Workshop {
         }
         case 'retry':
           requireState('ready', 'blocked', 'passed', 'attention');
-          update('waiting', { plan: null, evidence: null, reason: '', verifyPath: null, manualOnly: false });
+          update('waiting', { plan: null, evidence: null, reason: '', verifyPath: null, manualOnly: false,
+            gitAttempts: 0, retryAt: null, gitBlocked: false, scopeReview: null });
           return;
         case 'load':
           requireState('ready');
@@ -493,8 +550,10 @@ export class Workshop {
       path = await work('loadVerification', v);
     } catch (error) {
       this.store.control((q, tx) => {
-        q.versions.edit(v, 'blocked', { reason: errorText(error) }, tx.now);
-        receipt(q, tx, v, errorText(error));
+        if (automatic && recoverGit(q, tx, v, error)) return;
+        const reason = failureReason(v, error);
+        q.versions.edit(v, 'blocked', { reason, gitBlocked: automatic && !!error.recovery }, tx.now);
+        receipt(q, tx, v, reason);
       });
       throw error;
     }
@@ -504,11 +563,11 @@ export class Workshop {
     }
     const next = this.store.control((q, tx) => q.versions.edit(v, automatic ? 'checking' : 'testing',
       { verifyPath: path, interrupted: false, reason: '' }, tx.now));
-    if (automatic) return this.check(next, this.validators.has(key(v.cwd)) ? 'check' : 'checkout', {});
+    if (automatic) return this.check(next, this.validators.has(key(v.cwd)) ? 'check' : 'checkout', {}, true);
     return { path, candidate: v.plan.candidate };
   }
 
-  async check(v, action, body) {
+  async check(v, action, body, automatic = false) {
     const auto = action === 'check';
     const structural = action === 'checkout';
     const actor = structural ? 'QuestBoard' : auto ? '本机验证程序' : text(body.actor, 64);
@@ -526,8 +585,11 @@ export class Workshop {
       if (auto) await work('confirmVerification', v);
     } catch (error) {
       this.store.control((q, tx) => {
-        q.versions.edit(v, structural ? 'blocked' : 'testing', { reason: errorText(error) }, tx.now);
-        receipt(q, tx, v, errorText(error));
+        if (automatic && recoverGit(q, tx, v, error)) return;
+        const reason = failureReason(v, error);
+        const blocked = structural || (automatic && !!error.recovery);
+        q.versions.edit(v, blocked ? 'blocked' : 'testing', { reason, gitBlocked: blocked && !!error.recovery }, tx.now);
+        receipt(q, tx, v, reason);
       });
       throw error;
     }
@@ -548,7 +610,7 @@ export class Workshop {
     });
   }
 
-  async publish(v, actor) {
+  async publish(v, actor, automatic = false) {
     let commit;
     this.writing.add(v.project);
     try {
@@ -575,7 +637,8 @@ export class Workshop {
       });
     } catch (error) {
       this.store.control((q, tx) => {
-        const reason = commit ? 'Git 已合入，请重试合入以同步记录 ' + commit : errorText(error);
+        if (!commit && automatic && recoverGit(q, tx, v, error)) return;
+        const reason = commit ? 'Git 已合入，请重试合入以同步记录 ' + commit : failureReason(v, error);
         q.versions.edit(v, 'passed', { reason, manualOnly: true }, tx.now);
         receipt(q, tx, v, reason);
       });
