@@ -45,6 +45,19 @@ export const centerMessages = {
   "缓存文件过多，请人工核对": "Too many cache files to check automatically.",
   "存在未被 Git 忽略的缓存文件": "Some cache files are not ignored by Git.",
   "缓存文件被占用、只读或无法确认权限": "Cache files are busy, read-only or have unknown permissions.",
+  "Git 索引暂时被占用": "The Git index is temporarily locked.",
+  "缓存检查无法定位 Windows PowerShell": "Cannot locate Windows PowerShell for the cache check.",
+  "缓存文件为只读": "Read-only cache file",
+  "访问缓存文件被拒绝": "Cache file access denied",
+  "缓存文件被占用": "Cache file in use",
+  "缓存文件被锁定": "Cache file locked",
+  "缓存文件已不存在": "Cache file no longer exists",
+  "缓存目录已不存在": "Cache folder no longer exists",
+  "缓存路径过长": "Cache path too long",
+  "访问缓存文件超时": "Cache file access timed out",
+  "缓存设备忙": "Cache device busy",
+  "缓存文件检查失败": "Cache file check failed",
+  "缓存文件操作失败": "Cache file operation failed",
   "缓存路径或占用状态无法确认": "Cannot verify the cache path or locks.",
 
   // Jobs and scheduling
@@ -461,10 +474,21 @@ const patterns = [
   [/^主线忽略规则与任务改动冲突：(.+)$/, (_, path) => 'Incoming ignore rules would hide a pending file: ' + path],
   [/^资产已更新。无本地改动的任务工作区已同步至 (.+)$/, (_, commit) => 'Assets changed. Clean workspace updated to ' + commit],
   [/^已保存 (\d+) 张交付图片，可在需求详情中查看$/, (_, n) => 'Delivery images saved to this ticket: ' + n],
-  [/^已跳过缓存清理。(.+)$/, (_, reason) => 'Cache cleanup skipped. ' + label(reason)],
+  [/^缓存清理将在 (\d+) 秒后重试（(\d+\/3)）。(.+)$/, (_, seconds, count, reason) =>
+    'Retry cache cleanup in ' + seconds + 's (' + count + '). ' + formatCenterMessage(reason)],
+  [/^缓存清理重试已用尽。(.+)$/, (_, reason) => 'Cache cleanup retry limit reached. ' + formatCenterMessage(reason)],
+  [/^缓存检查第 (\d+\/\d+) 批超时（(\d+) 秒，本批已返回 (\d+\/\d+)）$/, (_, batch, seconds, count) =>
+    'Cache check batch ' + batch + ' timed out after ' + seconds + 's (' + count + ' results).'],
+  [/^缓存检查第 (\d+\/\d+) 批执行失败（PowerShell (.+)）$/, (_, batch, code) =>
+    'Cache check batch ' + batch + ' failed (PowerShell ' + code + ').'],
+  [/^缓存检查第 (\d+\/\d+) 批返回异常（收到 (\d+\/\d+)）$/, (_, batch, count) =>
+    'Invalid response from cache check batch ' + batch + ' (' + count + ' results).'],
+  [/^((?:缓存|访问缓存)[^：（]+)(?:（([^）]+)）)?(?:：(.+))?$/, (text, name, code, path) =>
+    Object.hasOwn(centerMessages, name) ? label(name) + (code ? ' (' + code + ')' : '') + (path ? ' · ' + path : '') : text],
+  [/^已跳过缓存清理。(.+)$/, (_, reason) => 'Cache cleanup skipped. ' + formatCenterMessage(reason)],
   [/^已清理 (\d+) 个缓存文件，合计 ([\d.]+) (字节|MiB|GiB)(?:。其余文件已保留。(.+))?$/, (_, count, amount, unit, reason) =>
     'Cache files removed: ' + count + ' · ' + amount + ' ' + (unit === '字节' ? 'bytes' : unit)
-      + (reason ? '. Remaining files kept. ' + label(reason) : '')],
+      + (reason ? '. Remaining files kept. ' + formatCenterMessage(reason) : '')],
   [/^已合入本地分支 (.+) · ([0-9a-f]+)(?: · 合并需求 #(\d+))?\n(.+?)　([\s\S]+)$/, (_, branch, commit, id, actor, note) =>
     'Merged into local branch ' + branch + ' · ' + commit + (id ? ' · Merge ticket #' + id : '')
       + '\n' + (actor === '本机验证程序' ? label(actor) : actor) + ' · ' + (actor === 'QuestBoard' ? label(note) : note)],

@@ -91,7 +91,16 @@ function actions(v, item, stale) {
 function cacheNote(v, { cacheCleanup: cache, retiredAt }) {
   if (!cache || retiredAt) return '';
   const waiting = v.paused ? tr('调度已暂停，恢复后在项目空闲时清理编译缓存。', 'The scheduler is paused. Build caches will be cleared once it resumes and the project is idle.') : tr('等待项目空闲后自动清理编译缓存。', 'Build caches will be cleared when the project is idle.');
-  const message = cache.state === 'pending' ? waiting : cache.state === 'running' ? tr('正在清理编译缓存…', 'Clearing build caches…') : localize(cache.message);
+  let message = cache.state === 'running' ? tr('正在清理编译缓存…', 'Clearing build caches…') : localize(cache.message);
+  if (cache.state === 'pending') {
+    message = waiting;
+    if (cache.retryAt) {
+      const time = new Date(cache.retryAt).toLocaleTimeString(en ? 'en-US' : 'zh-CN');
+      const retry = v.paused || Date.now() >= cache.retryAt ? waiting :
+        tr(`最早于 ${time} 在项目空闲时重试。`, `Retry when idle at or after ${time}.`);
+      message = localize(cache.reason) + ' · ' + tr('重试', 'Retry') + ` ${cache.retries}/3 · ` + retry;
+    }
+  }
   return `<p class="wb-hint wb-cache">${esc(message)}</p>`;
 }
 

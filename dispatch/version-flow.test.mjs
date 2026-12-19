@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join } from 'node:path';
@@ -293,6 +293,58 @@ test('accepted caches survive restart as pending, wait for another agent, then c
   await q.call('start');
   assert.equal((await cacheResult(q, next.job)).state, 'skipped');
   assert.equal(q.read(pch, active.cwd), 'other cache');
+});
+
+test('a temporary cache lock survives restart and retries automatically without changing acceptance', async t => {
+  const q = await setup(t, { automatic: true });
+  addUE(q);
+  const id = q.create('等待缓存解锁');
+  await q.dispatch(id, { dynamic: false, paths: ['Intermediate'], ue: true });
+  const turn = await q.wait(id);
+  q.write(pch, 'cache', turn.cwd);
+  turn.send(review());
+  const v = await q.wait(id, 'empty');
+  await q.call('pause');
+  const done = q.store.action(id, 'accept', { actor });
+  const windows = process.platform === 'win32';
+  const lock = windows ? join(turn.cwd, pch)
+    : join(q.git('-C', turn.cwd, 'rev-parse', '--absolute-git-dir'), 'index.lock');
+  const fd = openSync(lock, windows ? 'r' : 'wx');
+  let pending;
+  try {
+    await q.call('start');
+    for (let i = 0; i < 600; ++i) {
+      pending = (await q.list()).items.find(item => item.job === v.job)?.cacheCleanup;
+      if (pending?.retryAt || pending?.finishedAt) break;
+      await sleep(75);
+    }
+    assert.equal(pending.state, 'pending', JSON.stringify(pending));
+    assert.equal(pending.retries, 1);
+    assert.match(pending.reason, windows ? /占用（Win32 32）.*SharedPCH/ : /Git 索引暂时被占用/);
+    assert.equal(q.read(pch, turn.cwd), 'cache');
+    await q.call('pause');
+    await q.restart();
+    q.store.control(store => {
+      assert.deepEqual(store.versions.pendingCaches(pending.retryAt - 1), []);
+      assert.equal(store.versions.pendingCaches(pending.retryAt)[0].job, v.job);
+    });
+  } finally {
+    closeSync(fd);
+    if (!windows) unlinkSync(lock);
+  }
+  await q.call('start');
+  const saved = await cacheResult(q, v.job);
+  assert.equal(saved.state, 'done', JSON.stringify(saved));
+  assert.ok(saved.finishedAt >= pending.retryAt);
+  assert.equal(saved.files, 1);
+  assert.equal(saved.bytes, 5);
+  assert.equal(saved.lastFailure.reason, pending.reason);
+  assert.equal(saved.retryAt, undefined);
+  assert.equal(saved.reason, undefined);
+  assert.equal(existsSync(join(turn.cwd, pch)), false);
+  assert.equal(q.store.get(id).revision, done.revision);
+  assert.equal(q.store.get(id).status, 'done');
+  assert.deepEqual(q.center.events(v.job).events.slice(-2).map(e => e.text), [pending.message, saved.message]);
 });
 
 test('two automatic deliveries wait for UE, respect pause, and recheck the second against the new main', async t => {

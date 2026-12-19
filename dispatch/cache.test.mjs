@@ -1,11 +1,76 @@
 import assert from 'node:assert/strict';
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { formatCenterMessage } from '../public/center-messages.js';
 import test from 'node:test';
 import { cleanTaskCache } from './cache.mjs';
+import { checkCacheBatches } from './checkout-access.mjs';
+import { cacheOutcome } from './workshop.mjs';
 import { repo } from './fixture.mjs';
 import { loadVerification, openTask } from './worktrees.mjs';
 import { work } from './worker.mjs';
+
+test('preflight scales its time budget, checks all 4,173 paths and stops on a late timeout', () => {
+  const paths = Array.from({ length: 4173 }, (_, i) => 'Intermediate/Build/' + i + '.cpp.obj');
+  const calls = [];
+  function probe(batch, timeout) {
+    calls.push({ batch, timeout });
+    return { status: 0, stdout: '0\r\n'.repeat(batch.length) };
+  }
+  checkCacheBatches(paths, 0, probe);
+  assert.equal(calls.length, 9);
+  assert.deepEqual(calls.flatMap(call => call.batch), paths);
+  assert.ok(calls[0].timeout > calls.at(-1).timeout);
+  const first = calls[0].timeout;
+  assert.throws(() => checkCacheBatches(paths, 1, (batch, timeout) => {
+    if (batch.length < 512) return { error: { code: 'ETIMEDOUT' }, stdout: '0\n0\n', stderr: 'private' };
+    assert.ok(timeout > first && timeout <= 90000);
+    return probe(batch, timeout);
+  }), e => e.recovery === 'retry' && /9\/9 批超时.*2\/77/.test(e.message) && !e.message.includes('private'));
+});
+
+test('cache probes report specific permanent failures and retry only transient access errors', () => {
+  const run = (response, pattern, recovery) => assert.throws(
+    () => checkCacheBatches(['文件.pch', 'other.pch'], 0, () => ({ status: 0, ...response })),
+    e => e.recovery === recovery && pattern.test(e.message) && !e.message.includes('private'));
+  run({ stdout: '0\n32\n' }, /占用.*Win32 32.*other/, 'retry');
+  run({ stdout: '33\n0\n' }, /锁定.*33.*文件/, 'retry');
+  run({ stdout: '32\nreadonly\n' }, /只读.*other/);
+  run({ stdout: '5\n0\n' }, /拒绝.*Win32 5.*文件/);
+  run({ stdout: '0\n206\n' }, /路径过长.*206/);
+  run({ stdout: '0\n' }, /返回异常/);
+  run({ stdout: '0\nprivate\n' }, /返回异常/);
+  run({ error: { code: 'ENOENT' }, stderr: 'private' }, /PowerShell ENOENT/);
+});
+
+test('cleanup retry deadlines are bounded, accumulate partial counts and preserve the last cause', () => {
+  const start = { state: 'pending', requestedAt: 10 };
+  const blocked = { state: 'skipped', reason: '缓存文件被占用', retryable: true };
+  let entry = start;
+  for (const [i, seconds] of [5, 15, 45].entries()) {
+    const now = entry.retryAt ?? 100;
+    entry = cacheOutcome(entry, blocked, now);
+    assert.equal(entry.retries, i + 1);
+    assert.equal(entry.state, 'pending');
+    assert.equal(entry.retryAt, now + seconds * 1000);
+    assert.equal(entry.finishedAt, undefined);
+  }
+  const stopped = cacheOutcome(entry, blocked, entry.retryAt);
+  assert.equal(stopped.state, 'skipped');
+  assert.equal(stopped.retryAt, undefined);
+  assert.match(stopped.message, /重试已用尽.*占用/);
+  assert.match(formatCenterMessage(stopped.message), /retry limit reached.*Cache file in use/);
+  const timeout = { ...blocked, reason: '缓存检查第 9/9 批超时（16 秒，本批已返回 2/77）' };
+  assert.match(formatCenterMessage(cacheOutcome(start, timeout, 200).message), /Retry.*batch 9\/9.*16s.*2\/77/);
+  const partial = cacheOutcome(start, { ...blocked, state: 'partial', files: 1, bytes: 8 }, 200);
+  const saved = cacheOutcome(partial, { state: 'done', files: 2, bytes: 12 }, partial.retryAt);
+  assert.equal(saved.message, '已清理 3 个缓存文件，合计 20 字节');
+  assert.equal(saved.lastFailure.reason, blocked.reason);
+  const changed = cacheOutcome(partial, { state: 'skipped', reason: '工作区已变化' }, partial.retryAt);
+  assert.equal(changed.state, 'partial');
+  assert.equal(changed.retryAt, undefined);
+  assert.match(changed.message, /已清理 1 .*工作区已变化/);
+});
 
 const binary = 'Intermediate/Build/Win64/SharedPCH.h.pch';
 const object = 'Plugins/树木/Intermediate/Build/Win64/Module.Health.cpp.obj';
@@ -120,6 +185,21 @@ test('even ignored cache folders with a tracked file stay intact', async t => {
   assert.equal((await cleanTaskCache(v, () => true)).files, 1);
 });
 
+test('a read-only cache file is not retried and leaves other files in place', { skip: process.platform !== 'win32' }, async t => {
+  const { v, put, file } = project(t);
+  put(binary);
+  put(data);
+  chmodSync(file(data), 0o444);
+  try {
+    const result = await cleanTaskCache(v, () => assert.fail('read-only file cannot be approved'));
+    assert.equal(result.state, 'skipped');
+    assert.match(result.reason, /只读.*a\.udd/);
+    assert.ok(!result.retryable);
+    assert.ok(existsSync(file(binary)));
+    assert.ok(existsSync(file(data)));
+  } finally { chmodSync(file(data), 0o644); }
+});
+
 test('a Windows reader of one cache file protects the whole batch', { skip: process.platform !== 'win32' }, async t => {
   const { v, put, file } = project(t);
   put(binary);
@@ -128,7 +208,9 @@ test('a Windows reader of one cache file protects the whole batch', { skip: proc
   try {
     const result = await cleanTaskCache(v, () => assert.fail('locked cache cannot be approved'));
     assert.equal(result.state, 'skipped');
-    assert.match(result.reason, /占用/);
+    assert.match(result.reason, /占用.*Win32 32.*a\.udd/);
+    assert.equal(result.retryable, true);
+    assert.match(formatCenterMessage(result.reason), /Cache file in use.*Win32 32.*a\.udd/);
     assert.equal(existsSync(file(binary)), true);
     assert.equal(existsSync(file(data)), true);
   } finally { closeSync(fd); }

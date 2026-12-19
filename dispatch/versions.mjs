@@ -105,9 +105,10 @@ export class Versions {
       AND COALESCE(json_extract(data,'$.retryAt'),0)<=? ORDER BY updated,job LIMIT 1`).get(now));
   }
 
-  pendingCaches() {
+  pendingCaches(now = Date.now()) {
     return this.db.prepare(`SELECT job,project FROM versions
-      WHERE json_extract(data,'$.cacheCleanup.state')='pending' ORDER BY job`).all();
+      WHERE json_extract(data,'$.cacheCleanup.state')='pending'
+        AND COALESCE(json_extract(data,'$.cacheCleanup.retryAt'),0)<=? ORDER BY job`).all(now);
   }
 
   repairSource(ticket) {

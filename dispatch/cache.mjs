@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { checkCheckoutAccess } from './checkout-access.mjs';
 import { hash, records, refuse, status } from './git.mjs';
 import { legacyChannel } from './engines.mjs';
@@ -21,20 +21,21 @@ function checkout({ cwd, space, task, state, tip, merged }) {
   check(hash.test(tip) && (state === 'merged' ? hash.test(merged) : state === 'empty' && tip === task.head),
     '缺少已合入或无改动的交付记录');
   const git = taskRepo(cwd, { ...task, head: tip });
-  const ensureClean = () => {
-    check(!existsSync(join(git.dir, 'index.lock')) && !existsSync(join(git.dir, 'locked')),
-      '工作区或 Git 索引已锁定');
-    const snapshot = status(git, { light: true });
-    check(snapshot.head === tip && snapshot.branch === task.name && !snapshot.dirty.length &&
-      !snapshot.ignored.length, '工作区有本地修改或分支已变化');
-  };
-  ensureClean();
   const ancestor = (from, to) => {
     main(['merge-base', '--is-ancestor', from, to], undefined, undefined, true);
     check(main.lastStatus === 0, '目标分支已不再包含该交付');
   };
   if (state === 'merged') ancestor(tip, merged);
-  ancestor(merged || tip, 'refs/heads/' + task.targetBranch);
+  const ensureClean = () => {
+    check(!existsSync(join(git.dir, 'locked')), '工作区或 Git 索引已锁定');
+    if (existsSync(join(git.dir, 'index.lock'))) refuse('Git 索引暂时被占用', 'retry');
+    const snapshot = status(git, { light: true });
+    check(snapshot.head === tip && snapshot.branch === task.name && !snapshot.dirty.length &&
+      !snapshot.ignored.length, '工作区有本地修改或分支已变化');
+    // The target branch can move while Windows checks a large batch of files.
+    ancestor(merged || tip, 'refs/heads/' + task.targetBranch);
+  };
+  ensureClean();
   return { git, ensureClean };
 }
 
@@ -118,8 +119,7 @@ export async function cleanTaskCache(version, confirm) {
     const names = files.map(f => f.name);
     const ignored = git(['check-ignore', '-z', '--stdin'], names.join('\0') + '\0', undefined, true);
     check(ignored === names.join('\0') + '\0', '存在未被 Git 忽略的缓存文件');
-    try { checkCheckoutAccess(root, names, { exclusive: true }); }
-    catch { refuse('缓存文件被占用、只读或无法确认权限'); }
+    checkCheckoutAccess(root, names, { exclusive: true, retries: version.cacheRetries });
     ensureClean();
     if (!await confirm()) return null;
     // Never recursively delete a directory. A file added during the scan
@@ -137,7 +137,15 @@ export async function cleanTaskCache(version, confirm) {
     }
   } catch (e) {
     result.state = result.files ? 'partial' : 'skipped';
-    result.reason = e.safe || e.status ? e.message : '缓存路径或占用状态无法确认';
+    if (e.safe || e.status) result.reason = e.message;
+    else if (e.code && /^[A-Z0-9_]+$/.test(e.code)) {
+      // Report only a path relative to this workspace. Never include raw OS errors.
+      const path = e.path && version.task?.path ? relative(version.task.path, e.path) : '';
+      const name = path && !path.startsWith('..') && !isAbsolute(path) ? '：' + path.slice(0, 360) : '';
+      result.reason = '缓存文件操作失败（' + e.code + '）' + name;
+    } else result.reason = '缓存路径或占用状态无法确认';
+    if (e.recovery === 'retry' || ['EBUSY', 'EAGAIN', 'ETIMEDOUT', 'EMFILE', 'ENFILE'].includes(e.code))
+      result.retryable = true;
   }
   return result;
 }

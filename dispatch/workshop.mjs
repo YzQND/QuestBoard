@@ -41,17 +41,37 @@ function acceptedWorkspace(q, v) {
     (first === v.job || owner.state === 'superseded');
 }
 
-function cacheReceipt(q, tx, v, result) {
-  const bytes = result.bytes ?? 0;
+// Keep the retry deadline and counts on this delivery, independent of Git retries.
+// A later attempt always rescans the workspace and checks acceptance again.
+export function cacheOutcome(previous, result, now) {
+  const files = (previous.files ?? 0) + (result.files ?? 0);
+  const bytes = (previous.bytes ?? 0) + (result.bytes ?? 0);
+  const retries = previous.retries ?? 0;
+  const delay = result.retryable && [5, 15, 45][retries];
+  const outcome = { requestedAt: previous.requestedAt, files, bytes, retries };
+  if (result.reason) {
+    outcome.reason = result.reason;
+    outcome.lastFailure = { time: now, reason: result.reason };
+  } else if (previous.lastFailure) outcome.lastFailure = previous.lastFailure;
+  if (delay) {
+    return { ...outcome, state: 'pending', retries: retries + 1, retryAt: now + delay * 1000,
+      message: `缓存清理将在 ${delay} 秒后重试（${retries + 1}/3）。${result.reason}` };
+  }
   const amount = bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(2) + ' GiB'
     : bytes >= 2 ** 20 ? (bytes / 2 ** 20).toFixed(1) + ' MiB' : bytes + ' 字节';
-  const note = result.files ? '已清理 ' + result.files + ' 个缓存文件，合计 ' + amount : '未发现可自动清理的编译缓存';
-  const message = result.state === 'skipped' ? '已跳过缓存清理。' + result.reason :
-    result.state === 'partial' ? note + '。其余文件已保留。' + result.reason : note;
-  const cacheCleanup = { ...v.cacheCleanup, files: 0, bytes, ...result, message, finishedAt: tx.now };
+  const note = files ? '已清理 ' + files + ' 个缓存文件，合计 ' + amount : '未发现可自动清理的编译缓存';
+  const state = result.state === 'done' ? 'done' : files ? 'partial' : 'skipped';
+  const reason = result.retryable ? '缓存清理重试已用尽。' + result.reason : result.reason;
+  const message = state === 'skipped' ? '已跳过缓存清理。' + reason :
+    state === 'partial' ? note + '。其余文件已保留。' + reason : note;
+  return { ...outcome, state, message, finishedAt: now };
+}
+
+function cacheReceipt(q, tx, v, result) {
+  const cacheCleanup = cacheOutcome(v.cacheCleanup, result, tx.now);
   q.versions.edit(v, v.state, { cacheCleanup }, tx.now);
   // Keep the ticket revision and the delivery's timestamp stable for rework.
-  receipt(q, tx, v, message, false);
+  receipt(q, tx, v, cacheCleanup.message, false);
 }
 
 // Persist backoff in the delivery, not in a timer holding the editor lane.
@@ -267,7 +287,7 @@ export class Workshop {
   cleanAccepted() {
     if (this.cleaning || this.center.paused || this.center.closing) return;
     const v = this.store.control((q, tx) => {
-      for (const { job, project } of q.versions.pendingCaches()) {
+      for (const { job, project } of q.versions.pendingCaches(tx.now)) {
         if (this.cacheBusy(q, project)) continue;
         const row = q.versions.get(job);
         if (acceptedWorkspace(q, row)) return row;
@@ -281,7 +301,8 @@ export class Workshop {
       return row?.updated === v.updated && !this.cacheBusy(q, v.project) && acceptedWorkspace(q, row);
     });
     const { cwd, space, task, state, tip, merged, engineProfile } = v;
-    this.track(work('cleanTaskCache', { cwd, space, task, state, tip, merged, engineProfile }, confirm)
+    const cacheRetries = v.cacheCleanup.retries ?? 0;
+    this.track(work('cleanTaskCache', { cwd, space, task, state, tip, merged, engineProfile, cacheRetries }, confirm)
       .catch(() => ({ state: 'skipped', reason: '缓存清理进程未能返回结果，请核对工作区' }))
       .then(result => {
         if (!result) return;
@@ -376,7 +397,7 @@ export class Workshop {
         verifyPath: v.verifyPath, evidence: v.evidence, reason: v.state === 'canceled'
           ? '执行已结束，保留任务目录。请在执行记录中核对原因和未交付的文件。' : v.reason,
         repairTicket: v.repairTicket, retiredAt: v.retiredAt, attached: !!(v.task && used.has(v.task.path)),
-        cacheCleanup: this.cleaning?.job === v.job ? { state: 'running' } : v.cacheCleanup,
+        cacheCleanup: this.cleaning?.job === v.job ? { ...v.cacheCleanup, state: 'running' } : v.cacheCleanup,
         repairOf: v.repair?.ticket, interrupted: !!v.interrupted, merged: v.merged };
     });
     const lane = q.versions.lane();
