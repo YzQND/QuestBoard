@@ -3,13 +3,24 @@ import { isAbsolute } from 'node:path';
 
 // One trusted executable, never a shell or a command from the ticket. Do not
 // pass board credentials, another provider's login or nested-session markers.
-export function spawnLines({ command, args, cwd, onLine, onExit, env = {}, claude = false }) {
+export function spawnLines({ command, args, cwd, onLine, onExit, onDiagnostic, env = {}, claude = false }) {
   if (!isAbsolute(command) || /\.(cmd|bat|ps1)$/i.test(command)) throw new Error('Invalid agent executable');
   const base = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !/^(?:QUESTBOARD_|CODEX_|OPENAI_|CLAUDECODE$|CLAUDE_CODE_(?:SESSION|ENTRYPOINT)|NODE_OPTIONS$|GIT_)/i.test(name)
     && (claude || !/^(?:ANTHROPIC_|CLAUDE_)/i.test(name))));
   const child = spawn(command, args, { cwd, env: { ...base, ...env }, windowsHide: true,
-    shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
+    shell: false, stdio: ['pipe', 'pipe', onDiagnostic ? 'pipe' : 'ignore'] });
+  if (onDiagnostic) {
+    child.stderr.setEncoding('utf8');
+    let tail = '';
+    child.stderr.on('data', chunk => {
+      const lines = (tail + chunk).split('\n');
+      tail = lines.pop().slice(-2048);
+      for (const line of lines) onDiagnostic(line.slice(-2048));
+    });
+    child.stderr.on('end', () => onDiagnostic(tail));
+    child.stderr.on('error', () => {});
+  }
   let partial = '', invalid = false, closing, exited = false;
   const done = Promise.withResolvers();
   function abort() {
@@ -58,6 +69,7 @@ export function spawnLines({ command, args, cwd, onLine, onExit, env = {}, claud
     } finally { clearTimeout(force); clearTimeout(timer); }
   }
   return {
+    pid: child.pid,
     send(message) { writable(); child.stdin.write(JSON.stringify(message) + '\n'); },
     end(prompt) { writable(); child.stdin.end(prompt); },
     close() { return closing ??= shutdown(); },

@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { agyFailure, classify } from './acp-errors.mjs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { scopes } from '../dispatch/resources.mjs';
 import { toolBridge } from './bridge.mjs';
@@ -42,8 +44,70 @@ export function acpAdapter({ name, command, args = [], mcpOnly, resume = false, 
     phases: false, steer: false, interrupt: true, images: true, extraRoots: true,
     create({ cwd, tools, model, effort, fetched }) {
       if (model || effort) throw fault('ACP 仅支持平台默认模型和思考深度');
-      return driver(launch, cwd, tools, resume, fetched);
+      return resilient(launch, cwd, tools, resume, fetched);
     },
+  };
+}
+
+// One shared retry budget per dispatch. A fresh transport avoids stale model
+// caches. After a prompt, reconnect only to the original resumable session.
+function resilient(launch, cwd, tools, resume, fetched) {
+  const stop = new AbortController();
+  let current, session, options, attempts = 0, started = false;
+  async function connect() {
+    current = driver(launch, cwd, tools, resume, fetched);
+    session = undefined;
+    session = options.id ? await current.resume(options) : await current.open(options);
+  }
+  async function retry(error, emit) {
+    if (!error.retryable || stop.signal.aborted || fetched?.() || (started && !resume)) throw error;
+    if (attempts >= 2) throw fault(error.message + '（自动重试 2 次后仍失败）');
+    const seconds = [2, 5][attempts++];
+    emit?.('status', error.message + '，' + seconds + ' 秒后自动重试（' + attempts + '/2）');
+    await current.close();
+    await delay(seconds * 1000, undefined, { signal: stop.signal });
+  }
+  async function open(policy, load = false) {
+    if (session || stop.signal.aborted || (load && !validId(policy.id))) throw fault();
+    options = { ...policy, id: load ? policy.id : undefined };
+    for (;;) {
+      try { await connect(); break; }
+      catch (error) {
+        if (!error.retryable) { await current.close(); throw error; }
+        await retry(error);
+      }
+    }
+    options.id = session.id;
+    return { id: session.id, run, interrupt };
+  }
+  async function run(text, emit) {
+    if (started) throw fault();
+    started = true;
+    try {
+      let reconnect = false;
+      while (!stop.signal.aborted) {
+        try {
+          if (reconnect) await connect();
+          if (stop.signal.aborted) break;
+          return await session.run(text, emit);
+        } catch (error) {
+          await retry(error, emit);
+          reconnect = true;
+        }
+      }
+    } catch (error) { if (!stop.signal.aborted) throw error; }
+    return { status: 'interrupted' };
+  }
+  async function interrupt() {
+    stop.abort();
+    if (session) await session.interrupt();
+    else await current?.close();
+  }
+  return {
+    open: opts => open(opts),
+    ...(resume && { resume: opts => open(opts, true) }),
+    get info() { return attempts ? 'ACP 已重连，自动重试次数：' + attempts : ''; },
+    close() { stop.abort(); return current?.close(); },
   };
 }
 
@@ -52,6 +116,12 @@ export function acpAdapter({ name, command, args = [], mcpOnly, resume = false, 
 function driver(launch, cwd, tools, resume, fetched) {
   let transport, bridge, pending, closed, failed, sessionId, lastMessage, roots, network;
   let sequence = 0, cancelled = false, started = false, answer = '';
+  let activity = false, agy = false, diagnostic, spawned;
+  function issue(reason) {
+    const error = fault(reason.message);
+    error.retryable = reason.transient && !activity && !cancelled && !fetched?.();
+    return error;
+  }
   const active = () => pending?.method === 'session/prompt' && !cancelled && !closed && !failed;
 
   function fail(error = fault()) {
@@ -121,6 +191,7 @@ function driver(launch, cwd, tools, resume, fetched) {
   function update({ sessionId: id, update } = {}) {
     // Ignore replay during session/load, unrelated sessions and private thoughts.
     if (!active() || id !== sessionId) return;
+    if (['tool_call', 'tool_call_update', 'agent_message_chunk', 'agent_thought_chunk', 'plan'].includes(update?.sessionUpdate)) activity = true;
     if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') describe(update);
     if (update?.sessionUpdate === 'tool_call') answer = '';
     if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return;
@@ -139,6 +210,7 @@ function driver(launch, cwd, tools, resume, fetched) {
       if (method !== undefined) {
         if (id !== undefined) {
           if (method === 'session/request_permission') {
+            if (active()) activity = true;
             const outcome = typeof id === 'string' || Number.isSafeInteger(id) ? permission(params) : denied;
             send({ id, result: { outcome } });
           } else send({ id, error: { code: -32601, message: 'Method not found' } });
@@ -146,6 +218,12 @@ function driver(launch, cwd, tools, resume, fetched) {
         return;
       }
       // Never forward process output, error.data or the bridge's private config.
+      if (pending && id === pending.id && error && result === undefined) {
+        const why = classify([error.code, error.message, error.data?.code, error.data?.message,
+          typeof error.data === 'string' ? error.data : ''].filter(x => typeof x === 'string' || typeof x === 'number')
+          .map(x => String(x).slice(0, 2048)).join(' '));
+        return fail(why ? issue(why) : fault());
+      }
       if (!pending || id !== pending.id || error !== undefined ||
           !result || typeof result !== 'object' || Array.isArray(result)) return fail();
       pending.resolve(result);
@@ -161,8 +239,17 @@ function driver(launch, cwd, tools, resume, fetched) {
     }
     roots = [cwd, ...grantedRoots];
     network = options.permissions?.network === true;
-    transport = spawnLines({ ...launch, cwd, onLine, onExit: () => fail() });
+    spawned = Date.now();
+    transport = spawnLines({ ...launch, cwd, onLine,
+      onDiagnostic: text => { diagnostic = classify(text) ?? diagnostic; },
+      onExit: () => {
+        // A broken transport after submission is ambiguous. Never replay it.
+        if (diagnostic && !started) fail(issue(diagnostic));
+        else fail(fault(diagnostic?.message));
+      },
+    });
     const hello = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    agy = hello.agentInfo?.name === 'Antigravity ACP Server' && /(?:^|[\\/])agy(?:\.exe)?$/i.test(launch.command);
     if (hello.protocolVersion !== 1) throw fault('需要 ACP v1 协议');
     if (resume && hello.agentCapabilities?.loadSession !== true) throw fault('ACP 代理不支持恢复会话');
 
@@ -196,6 +283,11 @@ function driver(launch, cwd, tools, resume, fetched) {
     const { stopReason } = await request('session/prompt', { sessionId, prompt });
     if (cancelled || stopReason === 'cancelled') return { status: 'interrupted' };
     if (stopReason !== 'end_turn') throw fault('ACP 代理未完成本轮执行');
+    if (!activity && !fetched?.()) {
+      const reason = agy && await agyFailure(transport.pid, spawned);
+      if (reason) throw issue(reason);
+      if (diagnostic) throw fault(diagnostic.message);
+    }
     return { status: 'completed', answer };
   }
 

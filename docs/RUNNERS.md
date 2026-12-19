@@ -31,6 +31,12 @@ Claude Code 和 ACP 使用各自的原生工具修改代码、读写文件、运
 
 **只向可信代理分派可信工程。** Claude Code 获准自主使用原生工具。在 Windows 上，原生 Shell 以运行看板的本机用户权限执行。路径锁与编辑器通道用于协调任务，无法逐个拦截原生工具操作。需要强制隔离时，请在原生平台和操作系统中限制文件、命令和网络访问。模型服务可能收到工单、附件、代码和工具输出。要自行启动客户端，参见[外部 MCP 接单](MCP.md#中文)。
 
+### ACP 连接错误与自动重试
+
+启动阶段遇到明确的临时网络错误时，QuestBoard 最多重试两次，分别等待 2 秒和 5 秒。发出任务后，仅在平台支持恢复原会话、明确返回失败且尚未读取需求或开始执行时重试。等待期间可停止已启动的任务。登录失败、限流、额度不足、无法确认执行状态或已有工具活动时不会自动重发任务。
+
+看板只显示归类后的错误。Antigravity 若返回空结果，看板会尝试读取本次进程默认日志的末尾，判断是否在获取模型配置时断网。自定义日志位置或日志格式变化可能使这项诊断不可用。
+
 ### 添加 ACP 代理
 
 选择支持 [Agent Client Protocol v1](https://agentclientprotocol.com/protocol/v1/initialization) 和会话级 MCP 的可信本机 stdio 代理，先在代理中完成登录并检查其原生工具权限。看板不转发 `fs/*` 或 `terminal/*`，因此代理需自带工程操作能力。
@@ -107,6 +113,12 @@ Claude Code and ACP agents use their own tools to edit code, access files, run c
 Read the ticket at the start of each turn. The `grant` includes network permission, reserved paths and the editor slot. Claude Code can analyze in a read-only phase and then request write access and the editor slot. With both grants, it can use configured extra folders. ACP reserves resources for the whole job at dispatch. Agents that advertise [additional workspace roots](https://agentclientprotocol.com/protocol/v1/session-setup#additional-workspace-roots) receive the current directory grants on session creation or load.
 
 **Use trusted agents and projects only.** Claude Code can use its native tools autonomously. On Windows, native shells run with the permissions of the user running QuestBoard. Path locks and editor slots coordinate jobs. They cannot intercept individual tool operations. Configure the provider and operating system if you need enforced restrictions on files, commands or network access. Tickets, attachments, code and tool output may reach the provider. To launch clients yourself, see [external MCP claims](MCP.md#english).
+
+### ACP connection errors and retries
+
+QuestBoard retries explicit transient network failures at startup at most twice, after 2 and 5 seconds. Once a prompt has been sent, retries require a resumable session, a confirmed failure and no ticket read or execution activity. Stop cancels a pending reconnect on a running job. Authentication failures, rate limits, quota errors, ambiguous disconnects and tool activity prevent automatic replay.
+
+The board displays fixed error categories only. For an empty Antigravity turn it checks the tail of the current process's default log for failed model initialization. Custom log paths or changes to the log format may prevent this diagnosis.
 
 ### Add an ACP agent
 

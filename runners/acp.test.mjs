@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { modelFailure } from './acp-errors.mjs';
 import { acpAdapter } from './acp.mjs';
 
 const config = { name: 'Local ACP', command: process.execPath };
@@ -61,7 +62,7 @@ async function agent(scenario) {
   reply(hello, { protocolVersion: scenario === 'v2' ? 2 : 1, agentCapabilities: capabilities });
   if (['v2', 'no-load'].includes(scenario)) return;
   const start = await receive();
-  const load = ['load', 'mismatch', 'roots-load', 'roots-cleared'].includes(scenario);
+  const load = (['offline', 'recover'].includes(scenario) && start.method === 'session/load') || ['load', 'mismatch', 'roots-load', 'roots-cleared'].includes(scenario);
   assert.equal(start.method, load ? 'session/load' : 'session/new');
   assert.equal(start.params.sessionId, load ? id : undefined);
   assert.equal(start.params.cwd, process.cwd());
@@ -77,6 +78,23 @@ async function agent(scenario) {
   if (scenario === 'roots-broader') return reply(start, { sessionId: id, additionalDirectories: [
     ...start.params.additionalDirectories, tmpdir(),
   ] });
+  if (scenario === 'startup') {
+    const marker = join(process.cwd(), 'retry.marker');
+    try {
+      await writeFile(marker, '', { flag: 'wx' });
+      process.stderr.write('private TLS handshake timeout', () => process.exit(1));
+      return;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      await rm(marker);
+    }
+  }
+  if (scenario === 'broken') {
+    reply(start, { sessionId: id });
+    assert.equal((await receive()).method, 'session/prompt');
+    process.stderr.write('private ECONNRESET\n', () => process.exit(1));
+    return;
+  }
   if (scenario === 'exit') return process.exit(7);
   const child = spawn(server.command, server.args, {
     windowsHide: true, env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) },
@@ -104,6 +122,12 @@ async function agent(scenario) {
     assert.equal(prompt.method, 'session/prompt');
     assert.equal(prompt.params.sessionId, id);
     assert.match(prompt.params.prompt[0].text, /questboard_read.*questboard_guide.*JSON/);
+    if (['offline', 'auth', 'after-read', 'after-tool'].includes(scenario) || (scenario === 'recover' && !load)) {
+      if (scenario === 'after-read') await ticket(3);
+      if (scenario === 'after-tool') chunk('tool', id, 'tool_call');
+      return send({ id: prompt.id, error: { code: -32000, message: 'secret ECONNRESET',
+        data: { message: scenario === 'auth' ? 'unauthorized' : 'secret' } } });
+    }
     if (scenario === 'cancel') {
       assert.deepEqual(await receive(), { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: id } });
       assert.deepEqual(await ask(edit), no);
@@ -230,6 +254,74 @@ async function setup(t, scenario, resume = false) {
 
 if (process.argv[2] === '--fake-acp') await agent(process.argv[3]);
 else {
+  test('ACP recovers a dropped startup without requiring session support', async t => {
+    const { driver, options } = await setup(t, 'startup');
+    const session = await driver.open(options);
+    assert.match(driver.info, /重连/);
+    assert.equal((await session.run('assignment', () => {})).answer, 'final answer');
+  });
+
+  test('ACP does not replay ambiguous prompt disconnects or leak stderr', async t => {
+    const { driver, options } = await setup(t, 'broken', true);
+    const session = await driver.open(options);
+    const events = [];
+    await assert.rejects(session.run('assignment', k => events.push(k)), e =>
+      e.safe && /连接提前关闭/.test(e.message) && !/private/.test(e.message));
+    assert.deepEqual(events, ['start']);
+  });
+
+  test('ACP retries a transient prompt rejection on the same session with a fresh bridge', async t => {
+    const { driver, options, calls } = await setup(t, 'recover', true);
+    const session = await driver.open(options);
+    const events = [];
+    const result = await session.run('assignment', (k, m) => events.push(m));
+    assert.equal(result.answer, 'final answer');
+    assert.equal(calls(), 1);
+    assert.equal(events.filter(m => m.includes('自动重试')).length, 1);
+    assert.doesNotMatch(events.join(), /secret/);
+  });
+
+  test('ACP bounds retries and never exposes raw errors', { timeout: 20000 }, async t => {
+    const { driver, options, calls } = await setup(t, 'offline', true);
+    const session = await driver.open(options);
+    const events = [];
+    await assert.rejects(session.run('assignment', (k, m) => events.push(m)), e =>
+      e.safe && /自动重试 2 次/.test(e.message) && !/secret/.test(e.message));
+    assert.equal(events.filter(m => m.includes('自动重试')).length, 2);
+    assert.equal(calls(), 0);
+  });
+
+  test('ACP can cancel a scheduled reconnect', async t => {
+    const { driver, options } = await setup(t, 'offline', true);
+    const session = await driver.open(options);
+    const result = await session.run('assignment', kind => {
+      if (kind === 'status') void session.interrupt();
+    });
+    assert.equal(result.status, 'interrupted');
+  });
+
+  for (const scenario of ['auth', 'after-read', 'after-tool']) {
+    test('ACP never replays ' + scenario, async t => {
+      const { driver, options, calls } = await setup(t, scenario, true);
+      const session = await driver.open(options);
+      const events = [];
+      await assert.rejects(session.run('assignment', (k, m) => events.push(m)),
+        scenario === 'auth' ? /授权失败/ : /连接提前关闭/);
+      assert.equal(calls(), scenario === 'after-read' ? 1 : 0);
+      assert.equal(events.length, 1);
+    });
+  }
+
+  test('Antigravity model startup diagnostics require a matching failure, redact details and prioritize login', () => {
+    const log = 'W1218 429 cache.go:272] Cache(retrieveUserQuotaSummary): failed to get model config: Post "https://secret": EOF\n';
+    const failure = 'failed to construct executor: plan model not specified';
+    assert.equal(modelFailure(log), undefined);
+    assert.ok(modelFailure(log + failure).transient);
+    assert.doesNotMatch(modelFailure(log + failure).message, /secret/);
+    assert.ok(!modelFailure(failure).transient);
+    assert.ok(!modelFailure(log + 'failed to get model config: 401\n' + failure).transient);
+  });
+
   test('ACP uses trusted native tools with or without the legacy setting', async t => {
     for (const mcpOnly of [true, false, undefined]) {
       const adapter = acpAdapter({ ...config, mcpOnly });
