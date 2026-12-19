@@ -12,7 +12,9 @@ if (!isMainThread && workerData?.questboard) {
     };
     // A cache scan can take several seconds. Ask the owner to recheck the
     // acceptance and active jobs before deleting the first file.
-    const value = command === 'cleanTaskCache'
+    const value = command === 'buildMain'
+      ? (await import('./main-build.mjs')).buildMain(payload)
+      : command === 'cleanTaskCache'
       ? await (await import('./cache.mjs')).cleanTaskCache(payload, () => new Promise(resolve => {
           parentPort.once('message', resolve);
           parentPort.postMessage({ confirm: true });

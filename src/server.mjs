@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { runtime } from './runtime.mjs';
+import { loadBuilders } from '../dispatch/main-build.mjs';
 import { loadValidators } from '../dispatch/validator.mjs';
 import { spawn } from 'node:child_process';
 import { Store } from './store.mjs';
@@ -13,13 +14,14 @@ import { Center } from '../dispatch/center.mjs';
 const profile = runtime();
 const { port, url, dir, preview } = profile;
 mkdirSync(dir, { recursive: true });
+const builders = loadBuilders(join(dir, 'builders.json'));
 const validators = loadValidators(join(dir, 'validators.json'));
 const external = loadExternal(join(dir, 'agents.json'));
 const providers = await loadProviders(join(dir, 'runners.json'));
 const customAgy = providers.has('antigravity');
 if (!customAgy) autoRegister(providers, findCli('agy'));
 const store = new Store(join(dir, 'questboard.sqlite'));
-const center = new Center(store, providers, validators, external);
+const center = new Center(store, providers, validators, external, builders);
 center.port = port;
 const server = createServer(store, center, profile);
 

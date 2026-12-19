@@ -24,6 +24,11 @@ export const centerMessages = {
   "Claude Code 执行失败，请检查 CLI 版本、登录状态和可用额度": "Claude Code failed. Check your CLI version, sign-in status and quota.",
   "Claude Code 会话或工具与授权不一致": "The Claude Code session or tools do not match the grant.",
   // Deliveries and cache cleanup
+  "主工程编译成功": "Main project build succeeded.",
+  "主工程代码已更新，未配置自动编译，请先编译主工程再验收": "Main project code changed. Automatic builds are not configured. Build the main project before review.",
+  "主工程版本或工作目录已变化，请核对后重新编译": "Main project revision or files changed. Check them and rebuild.",
+  "主工程编译超时，请检查编译进程和日志": "Main project build timed out. Check the build process and log.",
+  "无法确认主工程编译结果，请检查主线和编译日志": "Could not confirm the main project build. Check the target branch and build log.",
   "请选择工作区内的普通图片文件": "Choose a regular image file in the workspace.",
   "图片须非空且不超过 8 MiB": "Images must be nonempty and at most 8 MiB.",
   "图片或所在目录已变化，请重新核对": "The image or its folder changed. Check again.",
@@ -429,6 +434,8 @@ function label(value) {
 }
 
 const patterns = [
+  [/^主工程编译失败（(.+)），请检查编译日志后重新编译$/, (_, code) =>
+    'Main project build failed (' + code + '). Check the build log and rebuild.'],
   [/^(.+)。(\d+) 秒后自动(重试合入|重新组合并验证)（(\d+\/3)）$/, (_, reason, seconds, action, count) =>
     formatCenterMessage(reason) + ' ' + (action === '重试合入' ? 'Retry merge' : 'Rebuild and verify') +
       ' in ' + seconds + 's (' + count + ').'],

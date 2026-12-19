@@ -9,6 +9,7 @@ data-preview/
 *.db
 *.db-*
 validators.json
+builders.json
 agents.json
 runners.json
 .env

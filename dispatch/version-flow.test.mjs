@@ -798,3 +798,64 @@ test('auto verification separates infrastructure trouble from a regression and n
   assert.equal(q.store.get(id).status, 'review');
   assert.equal(q.read(file), 'fixed');
 });
+
+function useMainBuilder(q, code) {
+  q.center.workshop.builders.set(key(q.cwd), {
+    program: process.execPath,
+    args: ['-e', [
+      "const fs = require('node:fs');",
+      "const head = require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();",
+      "const source = fs.readFileSync('Source/A.cpp', 'utf8');",
+      "const record = { head, source, cwd: process.cwd(), project: process.env.QB_PROJECT_DIR, candidate: process.env.QB_CANDIDATE };",
+      "fs.mkdirSync('Saved', { recursive: true });",
+      "fs.appendFileSync('Saved/main-build.jsonl', JSON.stringify(record) + '\\n');",
+      "process.exitCode = " + code,
+    ].join('\n')],
+  });
+}
+
+for (const code of [0, 42]) {
+  test('UE main build runs once after fast-forward and preserves the merge on exit ' + code, async t => {
+    const q = await setup(t, { automatic: true });
+    addUE(q);
+    useMainBuilder(q, code);
+    const id = q.create('主工程编译'), file = 'Source/A.cpp';
+    await q.dispatch(id, { dynamic: false, paths: [file], ue: true });
+    const turn = await q.wait(id);
+    q.write(file, 'new title', turn.cwd);
+    turn.send(review(file));
+    const v = await q.wait(id, 'merged');
+    q.center.pump();
+    const after = (await q.list()).items.find(item => item.job === v.job);
+    assert.equal(after.state, 'merged');
+    assert.equal(after.mainBuild.state, code === 0 ? 'succeeded' : 'failed');
+    assert.equal(after.mainBuild.code, code);
+    assert.equal(q.git('rev-parse', 'HEAD'), v.plan.candidate);
+    const output = 'Saved/main-build.jsonl';
+    const runs = q.read(output).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(runs, [{ head: v.plan.candidate, source: 'new title', cwd: q.cwd,
+      project: q.cwd, candidate: v.plan.candidate }]);
+    for (const dir of [turn.cwd, v.verifyPath]) assert.equal(existsSync(join(dir, output)), false);
+    assert.equal(q.git('status', '--porcelain'), '');
+    assert.equal(q.store.get(id).status, 'review');
+    assert.equal(q.store.get(id).events.filter(event => event.action === 'merge').length, 1);
+    // Unlike validator exit 42, a failed post-merge build cannot create a repair or re-publish.
+    assert.equal(q.store.list({ project: q.project }).length, 1);
+    assert.equal(q.center.snapshot(q.project).ueActive, 0);
+  });
+}
+
+test('UE main build skips a delivery with only a map and documentation', async t => {
+  const q = await setup(t, { automatic: true });
+  addUE(q);
+  useMainBuilder(q, 0);
+  const id = q.create('地图及说明'), paths = ['Content/L.umap', 'notes.md'];
+  await q.dispatch(id, { dynamic: false, paths, ue: true });
+  const turn = await q.wait(id);
+  for (const path of paths) q.write(path, 'changed', turn.cwd);
+  turn.send(review(...paths));
+  const v = await q.wait(id, 'merged');
+  for (const path of paths) assert.equal(q.read(path), 'changed');
+  for (const dir of [q.cwd, turn.cwd, v.verifyPath])
+    assert.equal(existsSync(join(dir, 'Saved/main-build.jsonl')), false);
+});

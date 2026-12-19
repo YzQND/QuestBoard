@@ -4,6 +4,7 @@ import { channelLabel, legacyChannel, sameChannel } from './engines.mjs';
 import { work } from './worker.mjs';
 import { area } from './worktrees.mjs';
 import { requestRepair, snapshotDelivery } from './repair.mjs';
+import { needsMainBuild } from './main-build.mjs';
 import { validateBuild } from './validator.mjs';
 import { assetWait, busyVersions } from './versions.mjs';
 import { LocalChanges } from './monitor.mjs';
@@ -164,10 +165,11 @@ function beginPublish(q, tx, v) {
 }
 
 export class Workshop {
-  constructor(center, validators = new Map()) {
+  constructor(center, validators = new Map(), builders = new Map()) {
     this.center = center;
     this.store = center.store;
     this.validators = validators;
+    this.builders = builders;
     this.inflight = new Set();
     this.local = new LocalChanges();
     this.writing = new Set();
@@ -394,6 +396,7 @@ export class Workshop {
         awaitingAcceptance: t.status === 'review' && t.agent === agent(t) && v.state === 'merged',
         manualOnly: !!v.manualOnly,
         revision: t.revision, task: v.task, tip: v.tip, files: v.files, plan: v.plan,
+        mainBuild: this.building === v.job ? { state: 'running' } : v.mainBuild,
         verifyPath: v.verifyPath, evidence: v.evidence, reason: v.state === 'canceled'
           ? '执行已结束，保留任务目录。请在执行记录中核对原因和未交付的文件。' : v.reason,
         repairTicket: v.repairTicket, retiredAt: v.retiredAt, attached: !!(v.task && used.has(v.task.path)),
@@ -636,6 +639,16 @@ export class Workshop {
     this.writing.add(v.project);
     try {
       commit = await work('publish', v);
+      let mainBuild;
+      if (needsMainBuild(v)) {
+        this.building = v.job;
+        try {
+          mainBuild = await work('buildMain', { cwd: v.cwd, ticket: v.ticket, commit,
+            branch: v.task.targetBranch, builder: this.builders.get(key(v.cwd)) });
+        } catch {
+          mainBuild = { state: 'failed', commit, time: Date.now(), message: '无法确认主工程编译结果，请检查主线和编译日志' };
+        } finally { this.building = undefined; }
+      }
       this.store.control((q, tx) => {
         const rows = [v];
         if (v.repair) rows.push(q.versions.repairSource(v.ticket));
@@ -650,9 +663,10 @@ export class Workshop {
             originalPlan: row.plan, plan: { ...v.plan, tip: row.tip, resolution: undefined },
           };
           q.versions.edit(row, 'merged', { ...resolved, merged: commit, mergedBy: actor, reason: '', interrupted: false,
-            evidence: v.evidence }, tx.now);
+            evidence: v.evidence, mainBuild }, tx.now);
           q.versions.keep(row.ticket, []);
           receipt(q, tx, row, message);
+          if (mainBuild) receipt(q, tx, row, mainBuild.message, false);
         }
         retarget(q, tx, v.project, commit);
       });

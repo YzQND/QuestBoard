@@ -69,7 +69,7 @@ function previousSession(q, provider, ticket, settings, resumeFrom) {
 }
 
 export class Center {
-  constructor(store, providers = defaults, validators, external = new Map()) {
+  constructor(store, providers = defaults, validators, external = new Map(), builders) {
     this.store = store;
     this.providers = providers;
     this.external = new Map([['mcp', 'MCP'], ...external]);
@@ -77,7 +77,7 @@ export class Center {
     this.paused = true;
     this.reason = '调度默认暂停，开启前请检查各项目排队任务';
     this.runners = new Map();
-    this.workshop = new Workshop(this, validators);
+    this.workshop = new Workshop(this, validators, builders);
   }
 
   start() {

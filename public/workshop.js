@@ -116,7 +116,9 @@ function delivery(v, item) {
       <time>${when(item.updated)}</time></div>
     <h2>${esc(ticketText(title))}</h2>
     ${item.merged && item.repairTicket ? `<p class="wb-hint">${tr(`已通过合并需求 ${link(item.repairTicket)} 一并合入`, `Merged with ticket ${link(item.repairTicket)}`)}</p>` : ''}
-    ${item.awaitingAcceptance ? `<p class="wb-hint">${tr('改动已进入正式工程。确认效果后，在待验收区点「验收通过」。', 'Changes have been merged. Verify the result, then select “Accept” on the review card.')}</p>` : ''}
+    ${item.mainBuild?.state === 'running' ? `<p class="wb-hint">${tr('代码已合入，正在编译主工程，请稍候。', 'Merged. Building the main project…')}</p>` : ''}
+    ${item.mainBuild?.message ? `<p class="${item.mainBuild.state === 'succeeded' ? 'wb-hint' : 'ac-alert'}">${esc(localize(item.mainBuild.message))}</p>` : ''}
+    ${item.awaitingAcceptance && (!item.mainBuild || item.mainBuild.state === 'succeeded') ? `<p class="wb-hint">${tr('改动已进入正式工程。确认效果后，在待验收区点「验收通过」。', 'Changes have been merged. Verify the result, then select “Accept” on the review card.')}</p>` : ''}
     ${task ? `<div class="wb-refs">
       <div>${tr('任务提交', 'Task commit')}<b>${hash(tip || task.head)}</b></div>
       ${icon('Plus')}<div>${tr('目标分支', 'Target')} · ${esc(task.targetBranch)}<b>${hash(plan?.target || task.base)}</b></div>
@@ -136,7 +138,7 @@ function delivery(v, item) {
     ${active ? `<section class="wb-check"><b>${tr(`独立验证区 · 占用${v.channel}`, `Verification workspace · ${v.channel} reserved`)}</b>${pathCopy(verifyPath)}
       <small>${state === 'checking' ? tr('正在检查候选版本，请勿修改验证区。', 'Checking the candidate. Leave this workspace unchanged.') : tr('请在此目录验证候选版本。确认编辑器、构建与子进程退出后再登记结果或释放。', 'Verify the candidate in this folder. Close the editor, builds and child processes before recording a result or releasing the workspace.')}</small></section>` : ''}
     ${evidence ? `<section class="wb-proof"><b>${icon('CircleCheck')}${esc(evidence.method === 'validator' ? localize(evidence.actor) : evidence.actor)} · ${when(evidence.time)}</b>
-      <p class="wb-note">${esc(evidence.method === 'checkout' ? localize(evidence.note) : evidence.note)}</p></section>` : ''}
+      <p class="wb-note">${item.mainBuild && evidence.method === 'checkout' ? tr('合入前的验证区记录 · ', 'Pre-merge verification · ') : ''}${esc(evidence.method === 'checkout' ? localize(evidence.note) : evidence.note)}</p></section>` : ''}
     ${state === 'passed' && v.scan?.total ? `<p class="ac-alert">${tr('正式工程有本地变更。若刚才合入中断，请先与候选版本核对，勿直接提交或丢弃。', 'The main project has local changes. If a merge was interrupted, compare them with the candidate before committing or discarding.')}</p>` : ''}
     ${actions(v, item, stale)}
     ${item.retiredAt ? `<h3>${tr('已回收工作区 · 保留分支', 'Workspace removed · Branch retained')}</h3>${pathCopy(task.name)}` :
