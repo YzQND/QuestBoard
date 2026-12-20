@@ -4,7 +4,7 @@
 
 **QuestBoard 是一个面向独立游戏制作人的 AI 游戏开发管理平台。**
 
-**[快速开始](#快速开始)**　 ·　 [下载最新版](https://github.com/YzQND/QuestBoard/releases/latest)　 ·　 [使用手册](docs/guide.md)　 ·　 [English](README.en.md)
+**[快速开始](#快速开始)**　 ·　 [下载最新版](https://github.com/YzQND/QuestBoard/releases/latest)　 ·　 [使用手册](docs/guide.md)　 ·　 [Agent 手册](#agent-手册)　 ·　 [English](README.en.md)
 
 </div>
 
@@ -73,7 +73,13 @@ npm start
 >
 > 在持续的项目实践中，已验证多 Agent 并行开发、独立 Git 工作区、UE 二进制资产访问协调、自动版本合入、冲突处理及交付验收等核心功能。其他 Agent 平台和游戏引擎的适配与实践验证仍在持续完善。
 
+## Agent 手册
+
+**[制作人 Agent 手册](QuestBoardForProducer.md)** — 与 Agent 敲定方案后，让它将确认的需求发布到指定项目。
+
+**[工作 Agent 手册](QuestBoardForAgent.md)** — 供接单的 Agent 查阅，涵盖需求领取、资源申请、进度更新和成果交付。
+
 ---
 
 **使用**　[配置 Agent](docs/RUNNERS.md#中文) · [并行开发](docs/PARALLEL.md) · [数据与配置](docs/guide.md#数据与配置) · [反馈问题](https://github.com/YzQND/QuestBoard/issues)<br>
-**开发**　[测试与打包](docs/guide.md#开发与测试) · [MCP](docs/MCP.md#中文) · [适配器开发](docs/ADAPTERS.md#中文) · [Agent 手册](QuestBoardForAgent.md) · [MIT](LICENSE)
+**开发**　[测试与打包](docs/guide.md#开发与测试) · [MCP](docs/MCP.md#中文) · [适配器开发](docs/ADAPTERS.md#中文) · [MIT](LICENSE)

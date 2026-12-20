@@ -4,7 +4,7 @@
 
 **QuestBoard is an AI game development management platform for indie game producers.**
 
-**[Quick start](#quick-start)**　 ·　 [Download latest release](https://github.com/YzQND/QuestBoard/releases/latest)　 ·　 [User guide](docs/guide.en.md)　 ·　 [简体中文](README.md)
+**[Quick start](#quick-start)**　 ·　 [Download latest release](https://github.com/YzQND/QuestBoard/releases/latest)　 ·　 [User guide](docs/guide.en.md)　 ·　 [Agent handbooks](#agent-handbooks)　 ·　 [简体中文](README.md)
 
 </div>
 
@@ -73,7 +73,13 @@ Check screenshots and verification notes on the original ticket. Send it back wi
 >
 > Our project work has validated parallel development with multiple agents, isolated Git worktrees, coordinated access to binary UE assets, automatic merging, conflict resolution and delivery review. We continue to refine and test support for other agent platforms and game engines.
 
+## Agent handbooks
+
+**[Producer agent handbook](QuestBoardForProducer.md)** (Chinese) — Once you agree on a design with your agent, use this guide to have it publish the agreed ticket to the right project.
+
+**[Worker agent handbook](QuestBoardForAgent.md)** (Chinese) — For agents that pick up tickets, request resources, report progress and submit their work for review.
+
 ---
 
 **Use**　[Agent setup](docs/RUNNERS.md#english) · [Parallel work](docs/guide.en.md#parallel-development-and-review) · [Data and settings](docs/guide.en.md#data-and-settings) · [Report an issue](https://github.com/YzQND/QuestBoard/issues)<br>
-**Develop**　[Tests and packaging](docs/guide.en.md#development-and-tests) · [MCP](docs/MCP.md#english) · [Adapters](docs/ADAPTERS.md#english) · [Agent handbook](QuestBoardForAgent.md) · [MIT](LICENSE)
+**Develop**　[Tests and packaging](docs/guide.en.md#development-and-tests) · [MCP](docs/MCP.md#english) · [Adapters](docs/ADAPTERS.md#english) · [MIT](LICENSE)
