@@ -103,8 +103,24 @@ export function checkAssetBase(cwd, task, files) {
   if (!paths.length) return;
   const git = mainRepo(cwd);
   const state = status(git, { light: true });
-  const moved = new Set([...state.dirty, ...changed(git, task.base, state.head)].map(key));
-  check(!paths.some(path => moved.has(key(path))), '所申请资产在正式工程已更新或有未提交改动，请核对后基于新版本重派');
+  check(state.branch === task.targetBranch, '正式工程已切换分支，无法继续这份交付');
+  const incoming = task.base === state.head ? [] : changed(git, task.base, state.head);
+  const moved = [...state.dirty, ...state.ignored, ...incoming].map(key);
+  const existing = [];
+  for (const path of paths) {
+    scopes(cwd, [path]);
+    if (existsSync(join(cwd, path))) existing.push(path);
+    const name = key(path);
+    if (moved.some(other => overlap(name, other))) {
+      refuse('正式工程中的资产已变化或存在未提交改动，已保留工作区：' + path);
+    }
+  }
+  // Light status skips ignored, untracked files. Probe just the requested
+  // paths so generated build directories never need a recursive scan.
+  if (existing.length) {
+    const [hidden] = records(git(['check-ignore', '-z', '--stdin'], existing.join('\0') + '\0', undefined, true));
+    if (hidden) refuse('正式工程已有同名文件，请先核对：' + hidden);
+  }
 }
 
 // Fast-forward the existing branch in place. Never stash, reset or replay

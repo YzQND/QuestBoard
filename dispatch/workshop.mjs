@@ -1,5 +1,6 @@
 import { agent, ensure } from './queue.mjs';
-import { key, readOnly } from './resources.mjs';
+import { key, overlap, readOnly } from './resources.mjs';
+import { refuse } from './git.mjs';
 import { channelLabel, legacyChannel, sameChannel } from './engines.mjs';
 import { work } from './worker.mjs';
 import { area } from './worktrees.mjs';
@@ -125,6 +126,22 @@ function locks(q, project) {
     ...q.manual().filter(j => j.project === project).map(j => ({ path: '', ticket: j.ticket }))];
 }
 
+// The caller holds the scheduler's IMMEDIATE transaction. Check the entire
+// batch, including live directory grants, before recording any file lock.
+function reserveDiscovered(q, tx, job, files) {
+  if (!files.length) return;
+  const current = q.job(job.id);
+  if (current.phase !== job.phase || current.request || !['starting', 'running'].includes(current.status) ||
+      q.versions.get(job.id)?.state !== 'editing') refuse('任务状态已变化，请刷新');
+  const occupied = locks(q, job.project).filter(lock => lock.ticket !== job.ticket);
+  for (const file of files) {
+    const other = occupied.find(lock => !lock.path || overlap(key(file), key(lock.path)));
+    if (other) refuse('二进制资产已被需求 #' + other.ticket + ' 占用：' + file);
+  }
+  q.versions.reserve({ ...current, paths: files }, tx.now);
+  q.log(job.id, 'resource', '已自动补锁 ' + files.join('、'), tx.now);
+}
+
 function canUseChannel(q, project, { publishing = false, stopped } = {}) {
   // Validators still run one at a time. Only jobs touching this
   // editor, its checkout or its shared caches need to wait for validation.
@@ -192,8 +209,12 @@ export class Workshop {
   async open(job) {
     const { version, last } = this.store.control(q => ({ version: q.versions.get(job.id), last: q.gitState(job.id) }));
     ensure(version?.state === 'editing', '该任务缺少有效的独立工作区');
-    const { task, git } = await work('startPhase', { job, version, last });
+    const { task, git, discovered } = await work('startPhase', { job, version, last });
+    if (job.recoverAsset && !discovered.includes(job.recoverAsset)) {
+      refuse('任务目录改动与上阶段记录不符，已保留现场');
+    }
     this.store.control((q, tx) => {
+      reserveDiscovered(q, tx, job, discovered);
       q.versions.edit(version, 'editing', { task }, tx.now);
       q.saveGit(job.id, git);
       if (!version.task) q.log(job.id, 'status', '独立工作区 ' + task.path + ' · ' + task.head, tx.now);
@@ -206,7 +227,11 @@ export class Workshop {
 
   async finish(job, result, last) {
     const version = this.store.control(q => q.versions.get(job.id));
-    return work('endPhase', { job, version, result, last });
+    const payload = { job, version, result, last };
+    const finished = await work('endPhase', payload);
+    if (!finished.discovered?.length) return finished;
+    this.store.control((q, tx) => reserveDiscovered(q, tx, job, finished.discovered));
+    return result ? work('endPhase', { ...payload, approved: finished.git }) : finished;
   }
 
   record(q, tx, job, result, finished) {

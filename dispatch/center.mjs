@@ -77,6 +77,7 @@ export class Center {
     this.paused = true;
     this.reason = '调度默认暂停，开启前请检查各项目排队任务';
     this.runners = new Map();
+    this.assetRecovery = new Map();
     this.workshop = new Workshop(this, validators, builders);
   }
 
@@ -84,7 +85,18 @@ export class Center {
     this.store.control((q, tx) => {
       q.owner(true);
       q.versions.recover(tx.now);
-      for (const job of q.current().filter(j => busy.includes(j.status))) {
+      // Only consider holds already present at startup. An agent response in
+      // the current run must never turn a manual pause into an automatic retry.
+      this.assetRecovery.clear();
+      for (const job of q.current()) {
+        if (job.status === 'held' && job.isolated && job.session && !job.request && !job.exclusive) {
+          const file = /^二进制资产须提前申请具体文件，无法按目录提交：(.+)$/.exec(job.reason)?.[1];
+          if (file && job.paths.some(dir => key(file).startsWith(key(dir) + '/')) &&
+              q.gitState(job.id)?.phase === job.phase && q.versions.get(job.id)?.state === 'editing') {
+            this.assetRecovery.set(job.id, { file, updatedAt: job.updatedAt });
+          }
+        }
+        if (!busy.includes(job.status)) continue;
         // release() records a pending request only after the driver has closed.
         // These jobs have no live process. Preserve FIFO order until manual start.
         if (job.status === 'running' && job.dynamic && job.session && job.request &&
@@ -396,6 +408,28 @@ export class Center {
     return this.store.control((q, tx) => {
       const state = resources(q, this.stopped);
       if (state.active >= LIMIT) return;
+      // The operator must first enable dispatch. Reuse the original session
+      // exactly once, with the normal workspace audit before driver creation.
+      for (const job of state.jobs) {
+        const recovery = this.assetRecovery.get(job.id);
+        if (!recovery || job.status !== 'held' || job.updatedAt !== recovery.updatedAt ||
+            this.runners.has(job.id) || !this.providers.get(job.provider)?.resume ||
+            this.platformWait(job.provider) || state.writing.has(job.project)) continue;
+        this.assetRecovery.delete(job.id);
+        try { revalidate(job); }
+        catch (error) {
+          if (!error.status) throw error;
+          q.update(job, 'held', error.message, tx.now);
+          continue;
+        }
+        const conflict = assetWait(job, state.locks);
+        if (conflict) {
+          q.update(job, 'held', conflict, tx.now);
+          continue;
+        }
+        q.update(job, 'starting', '准备恢复原会话', tx.now);
+        return { job: { ...q.job(job.id), recoverAsset: recovery.file } };
+      }
       const pending = state.jobs.filter(j => j.request).sort((a, b) => a.sequence - b.sequence);
       for (const job of pending) {
         if (this.runners.has(job.id) || this.platformWait(job.provider) || waiting(job, state)) continue;

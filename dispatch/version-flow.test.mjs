@@ -859,3 +859,199 @@ test('UE main build skips a delivery with only a map and documentation', async t
   for (const dir of [q.cwd, turn.cwd, v.verifyPath])
     assert.equal(existsSync(join(dir, 'Saved/main-build.jsonl')), false);
 });
+
+const art = 'Art/Display';
+const model = [art + '/Scene.blend', art + '/Scene.glb'];
+const retained = (q, ticket) => q.store.control(s => s.versions.locks(q.project)
+  .filter(lock => lock.ticket === ticket).map(lock => lock.path).sort());
+
+async function editModel(t, dynamic = false) {
+  const q = await setup(t);
+  const id = q.create('离线制作模型');
+  for (const path of model) q.write(path, 'base\0' + path);
+  q.git('add', '--', ...model);
+  q.git('commit', '-qm', 'reference model');
+  await q.dispatch(id, dynamic ? {} : { dynamic: false, paths: [art], ue: false });
+  if (dynamic) (await q.wait(id)).send(claim([art]));
+  const turn = await q.wait(id);
+  assert.equal(turn.grant.ue, false);
+  assert.deepEqual(retained(q, id), []);
+  for (const path of model) q.write(path, 'offline\0' + path, turn.cwd);
+  return { q, id, turn };
+}
+
+async function expectHeld(q, id, reason) {
+  const job = () => q.center.snapshot(q.project).jobs.find(j => j.ticket === id);
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline && ['starting', 'running'].includes(job().status) && !q.turns.has(id)) await sleep(50);
+  const current = job();
+  assert.equal(current.status, 'held', current.reason);
+  assert.match(current.reason, reason);
+  return current;
+}
+
+test('directory assets get exact locks before switching to UE and retain them until integration', async t => {
+  const { q, id, turn } = await editModel(t, true);
+  const map = 'Content/L.umap';
+  q.write('notes.md', 'unrelated');
+  q.git('commit', '-am', 'unrelated update');
+  turn.send(claim([map]));
+  const editor = await q.wait(id);
+  assert.equal(editor.id, turn.id);
+  assert.equal(editor.cwd, turn.cwd);
+  assert.equal(editor.grant.ue, true);
+  assert.deepEqual(editor.grant.paths, [map]);
+  assert.deepEqual(retained(q, id), [...model, map]);
+  for (const path of model) assert.equal(q.read(path, editor.cwd), 'offline\0' + path);
+  editor.send(review(...model));
+  await q.wait(id, 'ready');
+  await q.restart();
+  assert.deepEqual(retained(q, id), model);
+  await q.approve(await q.item(id));
+  assert.deepEqual(retained(q, id), []);
+  for (const path of model) assert.equal(q.read(path), 'offline\0' + path);
+  assert.equal(q.read('notes.md'), 'unrelated');
+});
+
+test('directory assets are locked before an interrupted session resumes and on direct submission', async t => {
+  const { q, id, turn } = await editModel(t, true);
+  turn.send({ status: 'blocked', result: '制作中断', verification: '未进入编辑器' });
+  const held = await expectHeld(q, id, /制作中断/);
+  assert.deepEqual(retained(q, id), []);
+  q.write(model[1], 'unsaved main');
+  await q.call('jobs/' + held.id + '/resume');
+  await expectHeld(q, id, /正式工程|主线/);
+  assert.deepEqual(retained(q, id), []);
+  assert.equal(q.read(model[1]), 'unsaved main');
+  q.write(model[1], 'base\0' + model[1]);
+  await q.call('jobs/' + held.id + '/resume');
+  const resumed = await q.wait(id);
+  assert.equal(resumed.id, turn.id);
+  assert.equal(resumed.cwd, turn.cwd);
+  assert.equal(resumed.grant.ue, false);
+  assert.deepEqual(retained(q, id), model);
+  const extra = art + '/Texture.png';
+  q.write(extra, 'new texture', resumed.cwd);
+  resumed.send(review(...model, extra));
+  await q.wait(id, 'ready');
+  assert.deepEqual(retained(q, id), [...model, extra]);
+  for (const path of model) assert.equal(q.read(path), 'base\0' + path);
+});
+
+test('directory assets recheck an already retained file on a second resume', async t => {
+  const { q, id, turn } = await editModel(t, true);
+  const stop = { status: 'blocked', result: '需人工确认', verification: '已保留现场' };
+  turn.send(stop);
+  const held = await expectHeld(q, id, /需人工确认/);
+  await q.call('jobs/' + held.id + '/resume');
+  const resumed = await q.wait(id);
+  assert.deepEqual(retained(q, id), model);
+  resumed.send(stop);
+  await expectHeld(q, id, /需人工确认/);
+  q.write(model[0], 'new producer work');
+  await q.call('jobs/' + held.id + '/resume');
+  await expectHeld(q, id, /正式工程/);
+  assert.deepEqual(retained(q, id), model);
+  assert.equal(q.read(model[0], turn.cwd), 'offline\0' + model[0]);
+  assert.equal(q.read(model[0]), 'new producer work');
+});
+
+test('directory assets preserve an ignored name collision in the main checkout', async t => {
+  const { q, id, turn } = await editModel(t);
+  const texture = art + '/Local.png';
+  q.write('.gitignore', 'Saved/\n' + texture + '\n');
+  q.write(texture, 'ignored producer file');
+  q.write(texture, 'agent file', turn.cwd);
+  turn.send(review(...model, texture));
+  await expectHeld(q, id, /同名文件/);
+  assert.deepEqual(retained(q, id), []);
+  assert.equal(q.read(texture), 'ignored producer file');
+  assert.equal(q.read(texture, turn.cwd), 'agent file');
+  assert.equal(q.git('-C', turn.cwd, 'rev-parse', 'HEAD'), turn.grant.workspace.base);
+});
+
+for (const [scenario, reason] of [
+  ['another owner', /占用|持有/], ['overlapping directory', /占用|持有/],
+  ['dirty main', /正式工程|主线/], ['committed main', /正式工程|主线/], ['branch switch', /分支/],
+  ['missing editor grant', /通道/], ['outside grant', /未获授权/],
+]) {
+  test('directory assets refuse the whole delivery without a commit or partial locks on ' + scenario, async t => {
+    const { q, id, turn } = await editModel(t);
+    const files = [...model];
+    const other = q.create('并行制作');
+    if (scenario === 'another owner') {
+      // Simulate a reservation acquired after the directory grant but before the audit.
+      q.store.control((s, tx) => s.versions.reserve({
+        project: q.project, ticket: other, isolated: true, paths: [model[1]],
+      }, tx.now));
+    } else if (scenario === 'overlapping directory') {
+      await q.dispatch(other, { dynamic: false, paths: ['Art'], ue: false });
+      await q.wait(other);
+    } else if (scenario === 'branch switch') {
+      q.git('switch', '-qc', 'another-branch');
+    } else if (scenario.endsWith(' main')) {
+      q.write(model[1], 'producer');
+      if (scenario === 'committed main') q.git('commit', '-am', 'producer model');
+    } else {
+      const extra = scenario === 'outside grant' ? 'Art/Other.png' : art + '/Material.uasset';
+      files.push(extra);
+      q.write(extra, 'unapproved', turn.cwd);
+    }
+    turn.send(review(...files));
+    await expectHeld(q, id, reason);
+    assert.deepEqual(retained(q, id), []);
+    if (scenario === 'another owner') assert.deepEqual(retained(q, other), [model[1]]);
+    assert.equal(q.git('-C', turn.cwd, 'rev-parse', 'HEAD'), turn.grant.workspace.base);
+    for (const path of model) assert.equal(q.read(path, turn.cwd), 'offline\0' + path);
+    if (scenario.endsWith(' main')) assert.equal(q.read(model[1]), 'producer');
+  });
+}
+
+async function restartWithLegacyHold(t, q, id, turn) {
+  await q.call('pause');
+  turn.send({ status: 'blocked', result: '制作中断', verification: '未进入编辑器' });
+  const job = await expectHeld(q, id, /制作中断/);
+  const reason = '二进制资产须提前申请具体文件，无法按目录提交：' + model[0];
+  q.store.control((s, tx) => s.update(s.job(job.id), 'held', reason, tx.now));
+  const create = t.mock.method(q.center.providers.get('demo'), 'create');
+  await q.restart();
+  assert.equal(q.center.paused, true);
+  q.center.pump();
+  assert.equal(q.store.control(s => s.job(job.id).status), 'held');
+  assert.deepEqual(retained(q, id), []);
+  assert.equal(create.mock.callCount(), 0);
+  return create;
+}
+
+test('legacy directory assets resume the original session once after explicit scheduler start', async t => {
+  const { q, id, turn } = await editModel(t, true);
+  const create = await restartWithLegacyHold(t, q, id, turn);
+  await q.call('start');
+  const resumed = await q.wait(id);
+  assert.equal(resumed.id, turn.id);
+  assert.equal(resumed.cwd, turn.cwd);
+  assert.deepEqual(retained(q, id), model);
+  for (const path of model) assert.equal(q.read(path, resumed.cwd), 'offline\0' + path);
+  await q.call('start');
+  resumed.send(review(...model));
+  await q.wait(id, 'ready');
+  assert.equal(create.mock.callCount(), 1);
+});
+
+test('legacy directory assets reject a dirty main before launch and leave ordinary holds alone', async t => {
+  const { q, id, turn } = await editModel(t, true);
+  const other = q.create('等待人工确认');
+  await q.dispatch(other, { dynamic: false, paths: ['Source'], ue: false });
+  (await q.wait(other)).send({ status: 'blocked', result: '需人工确认', verification: '未完成' });
+  await expectHeld(q, other, /需人工确认/);
+  q.write(model[1], 'unsaved main');
+  const create = await restartWithLegacyHold(t, q, id, turn);
+  await q.call('start');
+  await expectHeld(q, id, /正式工程|主线/);
+  q.center.pump();
+  await expectHeld(q, other, /需人工确认/);
+  assert.equal(create.mock.callCount(), 0);
+  assert.deepEqual(retained(q, id), []);
+  assert.equal(q.read(model[1]), 'unsaved main');
+  assert.equal(q.read(model[1], turn.cwd), 'offline\0' + model[1]);
+});

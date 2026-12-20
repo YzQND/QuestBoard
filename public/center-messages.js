@@ -467,6 +467,10 @@ const patterns = [
   [/^文件在勾选后发生变化，请重新核对：(.+)$/, (_, path) => 'File changed after selection. Check again: ' + path],
   [/^正式工程已有同名文件，请先核对：(.+)$/, (_, path) => 'This path already exists in the main project: ' + path],
   [/^任务目录出现本轮未获授权的改动：(.+)$/, (_, path) => 'Changes outside the authorized scope: ' + path],
+  [/^已自动补锁 (.+)$/, (_, paths) => 'Automatically locked ' + paths.split('、').join(', ')],
+  [/^二进制资产已被需求 #(\d+) 占用：(.+)$/, (_, id, path) => 'Ticket #' + id + ' already holds this binary asset: ' + path],
+  [/^正式工程中的资产已变化或存在未提交改动，已保留工作区：(.+)$/, (_, path) =>
+    'This asset changed in the main project or has uncommitted edits. Workspace preserved: ' + path],
   [/^二进制资产须提前申请具体文件，无法按目录提交：(.+)$/, (_, path) => 'Binary assets need individual file locks: ' + path],
   [/^两边都修改了二进制资产，需制作人选择版本，禁止自动覆盖：(.+)$/, (_, path) =>
     'Both versions changed a binary asset. A producer must select one: ' + path],

@@ -20,7 +20,7 @@ function auditPhase(job, task, initial, last, ending) {
   const state = status(git, { light: true });
   if (state.staged.length || state.ignored.length) refuse('工作区含暂存或隐藏修改，请先人工检查');
   const pending = new Map(last?.pending);
-  const allowed = new Set(job.paths.filter(asset).map(key));
+  const granted = new Set([...job.paths, ...(last?.assets ?? [])].map(key));
   const dirty = new Set(state.dirty);
   for (const path of new Set([...dirty, ...pending.keys()])) {
     scopes(task.path, [path]);
@@ -28,9 +28,6 @@ function auditPhase(job, task, initial, last, ending) {
     if (pending.has(path) && current === pending.get(path)) continue;
     const resumed = !!last && last.phase === job.phase;
     if (!owns(job, path) || (!ending && !resumed)) refuse('任务目录出现本轮未获授权的改动：' + path);
-    if (asset(path) && !job.exclusive && !allowed.has(key(path))) {
-      refuse('二进制资产须提前申请具体文件，无法按目录提交：' + path);
-    }
     if (!job.ue && needsEditor([path], job.engineProfile)) {
       refuse(legacyChannel(job) ? 'UE 资产改动须在持有执行通道的阶段完成' : '资产改动须在持有编辑器通道的阶段完成');
     }
@@ -38,10 +35,14 @@ function auditPhase(job, task, initial, last, ending) {
     else pending.delete(path);
   }
   const assets = [...pending.keys()].filter(asset);
-  if (ending) checkAssetBase(job.cwd, task, assets);
-  else checkAssetBase(job.cwd, task, job.paths);
-  return { phase: job.phase, assets, pending: [...pending],
+  // Only actual changes inside this grant may request a missing file lock.
+  // An agent-supplied delivery list is never a source of authorization.
+  const discovered = job.exclusive ? [] : assets.filter(path => !granted.has(key(path)));
+  if (discovered.length) manifest(task.path, discovered);
+  checkAssetBase(job.cwd, task, ending ? assets : [...new Set([...job.paths, ...assets])]);
+  const gitState = { phase: job.phase, assets, pending: [...pending],
     base: initial ?? { branch: task.name, head: task.head, dirty: [], ignored: [] } };
+  return { git: gitState, discovered };
 }
 
 // Only carry edits already recorded by a completed phase. A new grant
@@ -69,14 +70,13 @@ export function startPhase({ job, version, last }) {
     for (const item of job.standards) checkStandard(job.cwd, task.path, item.path, item.name);
   }
   scopes(task.path, job.paths);
-  const git = auditPhase(job, task, base, last, false);
-  return { task, git };
+  return { task, ...auditPhase(job, task, base, last, false) };
 }
 
-export function endPhase({ job, version, last, result }) {
+export function endPhase({ job, version, last, result, approved }) {
   const task = version.task;
-  const next = auditPhase(job, task, last.base, last, true);
-  if (!result) return { git: next };
+  const { git: next, discovered } = auditPhase(job, task, last.base, last, true);
+  if (!result) return { git: next, discovered };
   const files = result.files ?? [];
   if (!Array.isArray(files) || files.length > 256) refuse('请列出最多 256 项实际改动文件');
   const paths = files.length ? manifest(task.path, files) : [];
@@ -85,6 +85,10 @@ export function endPhase({ job, version, last, result }) {
     refuse('交付清单与隔离目录改动不一致，请核对所有阶段的未提交文件');
   }
   if (!paths.length && !version.parent && version.repair) refuse('合并需求须实际修复问题后再交付，无解时请报告阻塞');
+  // A direct delivery must acquire every lock before moving the task ref.
+  // After the scheduler grants them, recheck the exact snapshot and main branch.
+  if (approved) verifyPending(task, approved, next.pending.map(([path]) => path));
+  else if (discovered.length) return { git: next, discovered };
   const title = job.title.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]+/gu, ' ').trim();
   const tip = paths.length ? commitGit(task.path, next.base, paths,
     'QuestBoard #' + job.ticket + ' ' + title, {
