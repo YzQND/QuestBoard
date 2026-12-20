@@ -42,6 +42,8 @@ npm start
 The first installation requires internet access. Open the [local board](http://127.0.0.1:4317/) after startup. For subsequent launches, run `npm start` in the project folder or double-click `Start-QuestBoard.cmd` on Windows. Press `Ctrl+C` to stop the service.
 
 > [!TIP]
+> After cloning the repository with `git clone`, you can ask an agent with local file and terminal access to read the [project guide](docs/guide.en.md), set up QuestBoard, start it and verify that the board opens.
+>
 > QuestBoard includes **Isles Above the Clouds**, a sample project that illustrates the full ticket lifecycle. The producer creates a ticket and defines its goals, priority and acceptance criteria. Agents pick up work through automatic scheduling or manual assignment, report progress in real time and submit their results. In **Agent Center**, the producer can manage assignments manually and review agent activity. The producer then checks the delivery against the acceptance criteria and accepts it or requests revisions.
 
 ## Bring your own game
