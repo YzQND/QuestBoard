@@ -1343,6 +1343,89 @@ h3 {
   font-size: 13px;
   scroll-margin-top: 70px;
 }
+/* Software updates */
+#version {
+  position: relative;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+#version svg { display: none }
+#version.available { color: var(--brand) }
+#version.available::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  right: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #e45269;
+}
+.update-banner, .update-settings, .update-settings label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.update-banner > div { flex: 1 }
+.update-banner h3 { margin: 0 0 3px; font-size: 16px }
+.update-banner small { color: var(--sub) }
+.update-settings {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 18px;
+  font-size: 13px;
+}
+.update-settings label { gap: 8px; margin: 0; font-weight: 500; cursor: pointer }
+.update-settings label input { margin: 0; padding: 0; width: 15px; height: 15px; accent-color: var(--brand); cursor: pointer }
+.update-settings label input:focus-visible { outline: 2px solid var(--brand) }
+#update-notes {
+  max-height: 36dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px;
+  margin-top: 20px;
+  font-size: 13px;
+  color: #444c62;
+  line-height: 1.65;
+  background: var(--surface);
+  border-radius: var(--radius);
+}
+#update-notes p { white-space: normal; font-size: inherit; color: inherit }
+#update-notes :last-child { margin-bottom: 0 }
+.update-result { margin-top: 14px; font-size: 13px; color: var(--sub) }
+.update-result summary { cursor: pointer }
+.update-result p { font-size: 13px }
+@media (min-width: 721px) and (max-width: 1550px) {
+  [data-update=true] .top { gap: 11px }
+}
+@media (max-width: 1440px) {
+  [data-update=true] #wb-badge :is(span, [data-help]) { display: none }
+}
+@media (max-width: 1330px) {
+  [data-update=true] .top :is(#sync, #profile span, #profile svg:last-child) { display: none }
+}
+@media (max-width: 1160px) {
+  [data-update=true] .top [data-do=guide] span { display: none }
+}
+@media (max-width: 540px) {
+  .update-banner { flex-wrap: wrap }
+  .update-banner > div { flex: 1 0 auto; max-width: 100% }
+  .update-banner button { font-size: 13px }
+  #version { padding: 0 3px }
+}
+@media (max-width: 450px) {
+  #version span { display: none }
+  #version svg { display: block }
+  [data-update=true] .top { gap: 4px; padding-inline: 9px }
+  [data-update=true] .top .control { padding-inline: 4px }
+  [data-update=true] #project svg:first-child { display: none }
+}
+@media (max-width: 360px) {
+  [data-update=true] .top:has(#wb-badge:not([hidden])) .brand { display: none }
+}
+
 @media (max-width: 1220px) {
   :root {
     --edge: 24px;

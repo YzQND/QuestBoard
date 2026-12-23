@@ -1,6 +1,6 @@
 # QuestBoard
 
-[简体中文](guide.md) · **English**　 |　 [Quick start](#quick-start) · [Add a project](#add-a-project) · [Agent setup](RUNNERS.md#english) · [Parallel development](PARALLEL.md) · [MIT](../LICENSE)
+[简体中文](guide.md) · **English**　 |　 [Quick start](#quick-start) · [Updates](#updating-questboard) · [Add a project](#add-a-project) · [Agent setup](RUNNERS.md#english) · [Parallel development](PARALLEL.md) · [MIT](../LICENSE)
 
 **A local board for game development, from the first brief to review.** Describe a ticket with reference images and acceptance criteria. Claim it yourself or choose an agent per ticket. Review screenshots, feedback and revisions together on the same card.
 
@@ -38,6 +38,34 @@ npm start
 Open the address printed in the terminal. The default is [the local board](http://127.0.0.1:4317/). Press Ctrl+C in the terminal to stop the service. To run a second instance on the same computer, set up [preview mode](#preview-mode) first.
 
 Select **EN** in the upper right to switch to English, or **中文** to switch back to Simplified Chinese. Your browser remembers the language for that site. The interface and built-in sample change languages. Your project names, tickets, comments and delivery records stay in their original language.
+
+## Updating QuestBoard
+
+**Users on v1.0.x or v1.1.0 need one manual upgrade.** You can go straight to a version with built-in updates (v1.2.0 or later). After that, Windows ZIP installations can update from the version number in the top right. Git checkouts, preview installations and other operating systems use manual upgrades.
+
+### Manual upgrade
+
+1. **Stop and back up.** Pause scheduling, wait for jobs, deliveries and chats to finish, and save unsent work. Press `Ctrl+C` in the launcher window to stop the service. Back up all of `data/`, including the database, attachments and settings. If you use `QUESTBOARD_DATA`, back up that directory instead. Preview installations always use `data-preview/`. Keep your environment variables and external configuration. Leave your game projects and neighboring `.qb-*` workspaces in place.
+2. **Replace the application.** Rename the old installation folder to keep a backup. Download `QuestBoard-*.zip` from [GitHub Releases](https://github.com/YzQND/QuestBoard/releases/latest) and extract it to the original path. For example, if your launcher was `D:\QuestBoard\Start-QuestBoard.cmd`, it should still be there after the upgrade.
+3. **Restore data before the first launch.** Copy the entire old `data/` folder or custom data directory back to its original location. Keep external data in place. For a preview installation, preserve the `.questboard-preview` marker and its separate `data-preview/` folder. Leave old program files and `node_modules/` behind.
+4. **Start and verify.** On Windows, double-click the new `Start-QuestBoard.cmd`. Alternatively, run `npm ci --omit=dev` followed by `npm start` in the new folder. QuestBoard updates the database schema on startup. Use your usual browser and address to check projects, tickets, attachments and execution settings before enabling scheduling. If you see only the sample project, stop the service and check your data path.
+
+**Git users** should complete step 1, skip steps 2–4 and run the following commands on a clean `main` branch. Save the commit ID printed by the first command. If the pull fails, resolve local differences before continuing.
+
+```sh
+git rev-parse HEAD
+git pull --ff-only
+npm ci --omit=dev
+npm start
+```
+
+**Manual rollback.** Stop the service and set aside any data created since the upgrade. Return the old installation to its original path. For a clean Git checkout, use `git switch --detach <previous-commit>` and reinstall dependencies. Replace the data directory with its pre-upgrade backup before restarting. The board will show records as of that backup.
+
+### One-click updates
+
+Click the version number in the top right and choose **Check for updates** to see the latest stable GitHub release and its notes. **Automatically check for updates** is on by default except in preview mode. Installation always requires confirmation. Pause scheduling, save unsent work and wait for jobs, deliveries and chats to finish. Choose **Update now → Update and restart** and keep the launcher window open.
+
+QuestBoard downloads the ZIP, verifies its SHA-256 checksum and installs dependencies in a temporary folder. It then stops the service and backs up the application (`program/`) and data (`data/`) under `.questboard-backups/<backup-id>/` in the installation folder. It replaces the program files and restarts. If the new version fails its startup check, the updater automatically restores the old application and data. Scheduling is paused after restart. Check your version and projects before enabling it. If automatic rollback is interrupted, stop the service, check the launcher window for the backup location and restore the old files from `program/` and the board data from `data/`. Backups include local settings. Keep them private and remove older backups once you have verified the new version.
 
 ## Add a project
 
@@ -241,7 +269,7 @@ Instances cannot coordinate resource locks. Give each its own game projects, dat
 
 ## Development and tests
 
-Run `npm run release` in a Windows Git checkout to package working files and a SHA-256 checksum under `dist/`. Packaging includes untracked, non-ignored files in the project source directories. Review `git status` and the archive, then test startup in a clean directory before publishing. Keep source in the repository and attach the ZIP and checksum to a GitHub Release.
+Set both package versions with `npm version <version> --no-git-tag-version`. Run `npm run release` in a Windows Git checkout. Attach `QuestBoard-v<version>.zip` and `QuestBoard-v<version>.zip.sha256` from `dist/<timestamp>/` to the matching stable `v<version>` release. The updater uses both filenames exactly as generated. Packaging includes untracked, non-ignored files in the project source directories. Review `git status` and the archive, then test startup in a clean directory before publishing. Keep source in the repository and attach the ZIP and checksum to a GitHub Release.
 
 Use an independent development copy to install all dependencies and run the test suite. Integration tests require Git. Browser tests use an installed copy of Microsoft Edge by default. Set `QB_BROWSER=chrome` to use Chrome.
 
@@ -250,6 +278,8 @@ npm ci
 npm test
 npm run test:ui
 ```
+
+On Windows, run `npm run test:update` to test upgrades and rollback after a failure using a temporary installation and test packages. No GitHub release is needed.
 
 Tests use isolated databases and save screenshots to `test-results/`. The generated sample art includes four WebP images and the [original prompt](../sample/PROMPT.txt) in `sample/`. The sample project icon is `public/island.webp`.
 

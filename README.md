@@ -42,6 +42,8 @@ npm start
 
 首次安装依赖需要联网。启动后访问[本机看板](http://127.0.0.1:4317/)。以后在项目目录运行 `npm start` 即可，Windows 用户也可以双击 `Start-QuestBoard.cmd`。按 `Ctrl+C` 停止服务。
 
+旧版用户请先按[升级指南](docs/guide.md#升级-questboard)备份数据并手动升级一次，之后 Windows 解压版可点击右上角版本号更新。
+
 > [!TIP]
 > 用 `git clone` 下载项目后，可以直接让具备本地文件和终端操作权限的 Agent 阅读[项目文档](docs/guide.md)，完成基础配置、启动 QuestBoard 并确认看板可以正常访问。
 >

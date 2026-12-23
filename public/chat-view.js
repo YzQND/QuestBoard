@@ -121,9 +121,9 @@ export function progress(steps, running) {
   }).join('');
 }
 
-export function renderMarkdown(node, text) {
+export function renderMarkdown(node, text, copyCode = true) {
   node.innerHTML = md.render(text);
-  for (const pre of node.querySelectorAll('pre')) {
+  if (copyCode) for (const pre of node.querySelectorAll('pre')) {
     pre.insertAdjacentHTML('afterbegin', toolButton('copy-code', 'Copy', tr('复制代码', 'Copy code')));
   }
   for (const table of node.querySelectorAll('table')) {

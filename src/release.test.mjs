@@ -27,7 +27,7 @@ test('release ships new code from the working tree without local data', {
   run('git', 'add', '--', 'README.md', 'scripts/Release.ps1');
   appendFileSync(join(checkout, 'README.md'), '\nWorking copy\n');
   const excluded = [
-    '.questboard-preview', '.env', '.npmrc', 'data/questboard.sqlite', 'data-preview/runners.json',
+    '.questboard-preview', '.questboard-backups/old/program/src/old.mjs', '.qb-update-preview/update.zip', '.env', '.npmrc', 'data/questboard.sqlite', 'data-preview/runners.json',
     'promo/demo.md', 'promo-video/src/clip.mjs', 'node_modules/example/index.mjs', 'private.md',
     'test-results/shot.png', 'dispatch/debug.local.mjs', 'src/.hidden.mjs', 'public/builders.json',
   ];
@@ -36,15 +36,17 @@ test('release ships new code from the working tree without local data', {
     writeFileSync(join(checkout, path), '// fixture');
   }
   const zip = release();
+  assert.equal(basename(zip), 'QuestBoard-v' + JSON.parse(readFileSync(join(source, 'package.json'))).version + '.zip');
   const hash = createHash('sha256').update(readFileSync(zip)).digest('hex').toUpperCase();
   assert.equal(readFileSync(zip + '.sha256', 'ascii').trim(), hash + '  ' + basename(zip));
   run('powershell.exe', '-NoProfile', '-Command',
     'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
-    "[IO.Compression.ZipFile]::ExtractToDirectory((Get-Item dist/*.zip).FullName, (Join-Path $PWD 'unpacked'))");
+    "[IO.Compression.ZipFile]::ExtractToDirectory((Get-Item dist/*/*.zip).FullName, (Join-Path $PWD 'unpacked'))");
   const unpacked = join(checkout, 'unpacked', 'QuestBoard');
   for (const path of [
     'README.md', 'QuestBoardForProducer.md', 'scripts/ue-client.py', 'dispatch/main-build.mjs',
     'dispatch/added.mjs', 'dispatch/scheduling.mjs', 'dispatch/ue-ports.mjs', 'dispatch/sync.test.mjs',
+    'src/server.mjs', 'src/service.mjs', 'src/update.mjs', 'src/update-host.mjs', 'src/update-release.mjs', 'public/update.js',
     'src/chat.mjs', 'src/chat-history.mjs', 'src/chat-context.mjs', 'src/chat-tools.mjs',
     'public/chat.js', 'public/chat-view.js', 'public/chat-input.js', 'public/chat.css', 'public/button-help.js',
     'runners/bridge-stdio.mjs', 'public/index.html', 'sample/gate.webp', 'lab/providers/codex.mjs',

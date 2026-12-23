@@ -1,6 +1,8 @@
 # Per-installation storage, previews and local settings
 data/
 data-preview/
+.questboard-backups/
+.qb-update-*/
 .questboard-preview
 *.sqlite
 *.sqlite-*

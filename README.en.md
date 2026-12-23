@@ -42,6 +42,8 @@ npm start
 
 The first installation requires internet access. Open the [local board](http://127.0.0.1:4317/) after startup. For subsequent launches, run `npm start` in the project folder or double-click `Start-QuestBoard.cmd` on Windows. Press `Ctrl+C` to stop the service.
 
+For older versions, [back up and upgrade manually](docs/guide.en.md#updating-questboard) once, then click the version number in the top right for future Windows ZIP updates.
+
 > [!TIP]
 > After cloning the repository with `git clone`, you can ask an agent with local file and terminal access to read the [project guide](docs/guide.en.md), set up QuestBoard, start it and verify that the board opens.
 >

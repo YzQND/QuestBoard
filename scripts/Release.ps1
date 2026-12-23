@@ -35,7 +35,10 @@ foreach ($file in $files) {
 $target = Join-Path $root 'dist'
 if (!(Test-Path -LiteralPath $target)) { New-Item -ItemType Directory -Path $target | Out-Null }
 if ((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked dist directory' }
-$out = Join-Path $target ("QuestBoard-{0}.zip" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$version = (Get-Content -LiteralPath 'package.json' -Raw -Encoding utf8 | ConvertFrom-Json).version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Set a stable version in package.json.' }
+$build = New-Item -ItemType Directory -Path (Join-Path $target (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+$out = Join-Path $build.FullName "QuestBoard-v$version.zip"
 $zip = [IO.Compression.ZipFile]::Open($out, 'Create')
 try {
     foreach ($file in $files) {

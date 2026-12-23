@@ -144,16 +144,16 @@ export function options(values, selected, label = v => v) {
     .map((v) => `<option value="${esc(v)}" ${selected === v ? 'selected' : ''}>${esc(label(v))}</option>`)
     .join('');
 }
-export async function api(path, body) {
+export async function api(path, body, headers) {
   const res = await fetch(
     '/api/' + path,
     body
       ? {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify(body),
         }
-      : {},
+      : { headers },
   );
   const data = await res.json();
   if (!res.ok) throw Object.assign(new Error(message(data.error)), { status: res.status });

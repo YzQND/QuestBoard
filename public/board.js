@@ -41,6 +41,7 @@ import {
 import { openCenter, centerAction, submitCenter, syncCenter } from './center.js';
 import { openChat, closeChat, syncChat } from './chat.js';
 import { checkLocalChanges } from './workshop.js';
+import { initUpdates } from './update.js';
 
 // Translate only labels marked in the static page, before any project or ticket content is rendered.
 if (en) {
@@ -489,6 +490,7 @@ if (document.body.dataset.demo === 'true') {
   $('.brand').title = tr('演示使用临时 Git 仓库和离线执行器', 'The demo uses a temporary Git repository and offline agents.');
   $('header [data-do=guide]').hidden = true;
 }
+if (!s.demo && document.body.dataset.update === 'true') initUpdates();
 const params = new URLSearchParams(location.search);
 if (params.has('project')) s.project = Number(params.get('project'));
 await refresh(true);

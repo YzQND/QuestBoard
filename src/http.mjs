@@ -78,7 +78,7 @@ async function staticFile(res, path, profile) {
   try {
     const data = await readFile(new URL(file, import.meta.url));
     if (profile && path === '/index.html') {
-      const attrs = `data-guide="${encodeURIComponent(profile.guide)}" data-preview="${!!profile.preview}" data-demo="${!!profile.demo}"`;
+      const attrs = `data-guide="${encodeURIComponent(profile.guide)}" data-preview="${!!profile.preview}" data-demo="${!!profile.demo}"${profile.update ? ' data-update="true"' : ''}`;
       return send(res, MIME.html, Buffer.from(data.toString().replace('<body>', '<body ' + attrs + '>')));
     }
     send(res, MIME[extension], data);
@@ -127,7 +127,14 @@ export function createServer(store, center = null, profile) {
       if (!req.url.startsWith('/') || req.url.startsWith('//') || req.url.includes('\\'))
         fail(400, '路径无效');
       const { pathname: path, searchParams } = new URL(req.url, 'http://' + host);
-      if (center && (path === '/api/center' || path.startsWith('/api/center/'))) {
+      const update = profile?.update;
+      const updating = update && (path === '/api/update' || path.startsWith('/api/update/'));
+      const readRequest = async () => {
+        const body = await readBody(req);
+        if (update?.draining) fail(409, '正在更新，请稍后再试');
+        return body;
+      };
+      if (updating || (center && (path === '/api/center' || path.startsWith('/api/center/')))) {
         if (req.headers['x-questboard-control'] !== '1' ||
             (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin'))
           fail(403, '仅允许本机控制中心操作');
@@ -136,7 +143,16 @@ export function createServer(store, center = null, profile) {
           if (profile?.demo && path.startsWith('/api/center/project-')) {
             fail(403, '离线演示仅可使用预设的临时工程');
           }
-          const body = await readBody(req);
+          const body = await readRequest();
+          if (updating) {
+            if (path !== '/api/update/install') return json(res, await update.command(path.slice('/api/update/'.length), body));
+            const plan = await update.prepare(body.version);
+            update.draining = true;
+            center.pause('正在更新，请稍后再试');
+            json(res, { id: plan.id });
+            server.emit('update', plan);
+            return;
+          }
           if (path.startsWith('/api/center/chat/')) {
             if (!chat) fail(403, '离线演示不连接对话平台');
             const action = path.slice('/api/center/chat/'.length);
@@ -146,6 +162,7 @@ export function createServer(store, center = null, profile) {
           return json(res, await center.command(path, body));
         }
         if (req.method === 'GET') {
+          if (updating && path === '/api/update') return json(res, update.status());
           if (path === '/api/center') return json(res, center.snapshot(searchParams.get('project')));
           const events = path.match(/^\/api\/center\/jobs\/([1-9]\d*)$/);
           if (events) return json(res, center.events(Number(events[1])));
@@ -175,7 +192,7 @@ export function createServer(store, center = null, profile) {
         const match = path.match(/^\/api\/images\/(\d+)$/);
         if (match) return await image(res, Number(match[1]), searchParams.get('thumb') === '1');
       } else if (req.method === 'POST') {
-        const body = await readBody(req);
+        const body = await readRequest();
         if (path === '/api/projects') return json(res, store.createProject(body));
         if (body.provider !== undefined && (path === '/api/tickets' || ['edit', 'claim'].includes(ticket?.[2]))) {
           const id = body.provider;
