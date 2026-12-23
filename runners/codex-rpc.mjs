@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
+import { agentEnvironment } from './process.mjs';
 
 export const stop = message => Object.assign(new Error(message), { safe: true, pause: true });
 
@@ -42,8 +43,8 @@ export async function executable() {
 }
 
 // Use a private stdio pipe. Never reuse an app process, capture stderr, or log RPC payloads.
-export function connect({ bin = process.env.QUESTBOARD_CODEX_BIN || 'codex', notify, disconnected, lab, callTool }) {
-  const env = { ...process.env };
+export function connect({ bin = process.env.QUESTBOARD_CODEX_BIN || 'codex', notify, disconnected, lab, callTool, mcpPort }) {
+  const env = agentEnvironment(mcpPort);
   for (const key of Object.keys(env)) {
     if (/^(OPENAI_|CODEX_|QUESTBOARD_)/i.test(key) && key !== 'CODEX_HOME') delete env[key];
   }

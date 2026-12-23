@@ -56,7 +56,7 @@ server.listen(port, '127.0.0.1', () => {
   if (!store.projects().length && process.env.QUESTBOARD_NO_SAMPLE !== '1') seed(store);
   console.log((preview ? 'QuestBoard 开发预览  ' : 'QuestBoard  ') + url + '\n' + dir + '\nCtrl+C 停止服务');
   open();
-  detect().then(status => {
+  detect(providers.has('antigravity')).then(status => {
     const label = ok => ok ? '已找到 / found' : '未找到 / missing';
     console.log('Agent CLI (未检查登录 / sign-in unchecked)');
     console.log('  Codex             ' + label(status.codex));
@@ -70,7 +70,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     if (stopping) return;
     stopping = true;
     const stopped = new Promise(resolve => server.close(resolve));
-    await Promise.all([stopped, center.close()]);
+    await Promise.all([stopped, center.close(), server.chat.close()]);
     store.close();
   });
 }

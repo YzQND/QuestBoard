@@ -27,6 +27,7 @@ import {
   show,
   toast,
 } from './ui.js';
+import { help } from './button-help.js';
 import {
   detail,
   editor,
@@ -38,6 +39,7 @@ import {
   updateLease,
 } from './ticket.js';
 import { openCenter, centerAction, submitCenter, syncCenter } from './center.js';
+import { openChat, closeChat, syncChat } from './chat.js';
 import { checkLocalChanges } from './workshop.js';
 
 // Translate only labels marked in the static page, before any project or ticket content is rendered.
@@ -182,7 +184,7 @@ function render() {
           <div class="welcome">${icon('Sparkles',21)}<img src="/mark.svg" width="56" height="56" alt="">${icon('Sparkles',16)}</div>
           <h2>${s.project ? tr('创建第一条需求', 'Create your first ticket') : tr('创建你的第一个游戏项目', 'Create your first game project')}</h2>
           <p>${tr('写下预期效果，附上参考图和验收标准。<br>Agent 接单后会在这里回填进度和成果。', 'Describe the goal, add reference images and set acceptance criteria.<br>Follow progress and review your agent’s work here.')}</p>
-          <button class="primary" data-do="${s.project ? 'new' : 'new-project'}">${icon('Plus')}${s.project ? tr('新建需求', 'New ticket') : tr('新建项目', 'New project')}</button>
+          <button class="primary" data-do="${s.project ? 'new' : 'new-project'}">${icon('Plus')}${s.project ? tr('新建需求', 'New ticket') : tr('新建项目', 'New project') + help('new-project')}</button>
           ${sample && sample.id !== s.project ? `<button class="control" data-do="pick" data-id="${sample.id}">${tr('查看示例看板', 'View sample board')}</button>` : ''}
         </div>`
       : `<div class="empty">${icon('SearchX',36)}<h2>${tr('没有匹配的需求', 'No matching tickets')}</h2>
@@ -233,6 +235,7 @@ async function refresh(force = false) {
     if (!unchanged) {
       top();
       render();
+      syncChat();
       if (panel.open && panel.querySelector('.agents')) agents();
     }
     await refreshDetail();
@@ -244,6 +247,8 @@ async function refresh(force = false) {
   }
 }
 async function selectProject(id) {
+  const chatting = !$('#chat').hidden;
+  if (chatting) closeChat();
   s.project = Number(id);
   history.replaceState(null, '', '?project=' + s.project + ($('#center').hidden ? '' : '&view=center'));
   localStorage.qbProject = s.project;
@@ -253,6 +258,7 @@ async function selectProject(id) {
   if (!$('#center').hidden) openCenter(true);
   top();
   await refresh(true);
+  if (chatting && s.project === Number(id)) await openChat(refresh);
 }
 function menu(anchor, html) {
   pop.innerHTML = html;
@@ -329,6 +335,16 @@ async function handle(btn) {
       return selectProject(id);
     case 'profile':
       return nameDialog();
+    case 'chat':
+      if (!s.project) return openProject();
+      if (!$('#chat').hidden && !id) {
+        closeChat();
+        history.replaceState(null, '', '?project=' + s.project);
+        return refresh(true);
+      }
+      if (panel.open) panel.close();
+      if (!$('#center').hidden) openCenter(false);
+      return openChat(refresh, Number(id), Number(btn.dataset.turn));
     case 'center':
       if (!s.project) return openProject();
       if ($('#center').hidden) return openCenter(true);
@@ -420,7 +436,9 @@ panel.addEventListener('submit', async (e) => {
   if (submit) submit.disabled = true;
   try {
     const kind = form.dataset.kind;
-    if (kind?.startsWith('ac-')) {
+    if (kind === 'chat') {
+      await form._save(new FormData(form));
+    } else if (kind?.startsWith('ac-')) {
       await submitCenter(form, refresh);
     } else if (kind === 'project') {
       await submitProject(form, selectProject);
@@ -446,6 +464,7 @@ document.addEventListener('keydown', (e) => {
   if (panel.open || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === 'Escape') pop.hidden = true;
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+  if (!$('#chat').hidden) return;
   if (e.key === '/' && $('#center').hidden) {
     e.preventDefault();
     search.focus();
@@ -465,6 +484,7 @@ if (preview === 'true') {
 }
 if (document.body.dataset.demo === 'true') {
   s.demo = true;
+  $('#chat-toggle').hidden = true;
   $('.brand b').textContent = tr('QB · 离线演示', 'QB · Offline demo');
   $('.brand').title = tr('演示使用临时 Git 仓库和离线执行器', 'The demo uses a temporary Git repository and offline agents.');
   $('header [data-do=guide]').hidden = true;
@@ -473,6 +493,9 @@ const params = new URLSearchParams(location.search);
 if (params.has('project')) s.project = Number(params.get('project'));
 await refresh(true);
 if (s.project && ['center', 'work'].includes(params.get('view'))) openCenter(true, undefined, params.get('view') === 'work');
+if (s.project && !s.demo && params.get('view') === 'chat') {
+  await openChat(refresh, Number(params.get('chat')), Number(params.get('turn'))).catch(report);
+}
 if (params.has('ticket')) {
   const id = Number(params.get('ticket'));
   if (s.tickets.some((t) => t.id === id)) await detail(id).catch(report);

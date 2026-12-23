@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { engineAsset, legacyChannel, sameChannel } from './engines.mjs';
 import { key, overlap } from './paths.mjs';
 export { key, overlap };
-import { isAbsolute, join, parse, resolve } from 'node:path';
+import { extname, isAbsolute, join, parse, resolve } from 'node:path';
 
 const board = realpathSync.native(resolve(import.meta.dirname, '..'));
 const windows = process.platform === 'win32';
@@ -105,18 +105,45 @@ function locks(scope) {
   return held;
 }
 
+// Only isolated UE editors can share the pool. Other engines, manual claims,
+// whole-project grants and old jobs without an assigned port retain exclusivity.
+export const isolatedUE = job => !!job.isolated && job.engineProfile === 'unreal';
+function separateEditors(a, b) {
+  if (![a, b].every(j => isolatedUE(j) && !j.exclusive && !j.legacyBuild &&
+    (!['running', 'stopping', 'held'].includes(j.status) || j.request || j.mcpPort))) return false;
+  if (a.id && a.id === b.id) return false;
+  if (a.project !== b.project && overlap(key(a.cwd), key(b.cwd))) return false;
+  // UBT owns these three build caches under its single-instance mutex.
+  // Arbitrary shared paths must still exclude concurrent writers.
+  const roots = j => (j.channelRoots || '').split('\n').filter(Boolean).map(key);
+  const buildCache = /\/(?:UNREALBUILDTOOL|UNREALENGINE\/INTERMEDIATE\/BUILD|ENGINE\/SAVED\/UNREALBUILDTOOL\/CACHE)$/;
+  const left = roots(a), right = roots(b);
+  return !left.some(p => overlap(p, key(b.cwd)) || right.some(q =>
+    overlap(p, q) && !(p === q && buildCache.test(p)))) && !right.some(p => overlap(p, key(a.cwd)));
+}
+
+// A directory can produce a new asset before its exact name is known.
+// Scope that reservation to the phase. Named code files remain mergeable.
+function directory(job, path) {
+  if (!extname(path)) return true;
+  try { return lstatSync(join(job.cwd, path), { throwIfNoEntry: false })?.isDirectory(); }
+  catch { return true; }
+}
+
 export function conflict(a, b) {
-  if (a.ue && b.ue && sameChannel(a, b)) return legacyChannel(a) ? 'UE 执行通道已占用' : '编辑器通道已占用';
+  if (a.ue && b.ue && sameChannel(a, b) && !separateEditors(a, b))
+    return legacyChannel(a) ? 'UE 执行通道已占用' : '编辑器通道已占用';
   if (!a.cwd || !b.cwd) return a.project === b.project ? '同一工程已被占用' : '';
   // Isolated text edits have separate files and build inputs. An explicit
   // whole-project grant or a manual claimant still excludes other writers.
   if (a.isolated && b.isolated && a.project === b.project && !a.exclusive && !b.exclusive) {
     const shared = (a.paths ?? []).some(left => (b.paths ?? []).some(right =>
-      (asset(left) || asset(right)) && overlap(key(left), key(right))));
+      overlap(key(left), key(right)) && (asset(left) || asset(right) ||
+        (directory(a, left) && directory(b, right)))));
     return shared ? '二进制资产已占用' : '';
   }
   const right = locks(b);
   return locks(a).some(left => right.some(path => overlap(left, path))) ? '工程资源范围重叠' : '';
 }
 
-export const asset = path => engineAsset(path) || /\.(blend|fbx|glb|psd|exr|tga|png|jpe?g|tiff?|webp|wav|ogg|mp[34]|mov|zip|7z|pak|dll|exe)$/i.test(path);
+export const asset = path => engineAsset(path) || /\.(blend|fbx|glb|psd|exr|tga|png|jpe?g|tiff?|webp|dds|hdr|bmp|gif|ico|ttf|otf|wav|ogg|flac|mp[34]|mov|webm|zip|7z|pak|dll|lib|exe|bin)$/i.test(path);

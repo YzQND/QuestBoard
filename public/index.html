@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="/center.css" />
     <link rel="stylesheet" href="/workshop.css" />
     <link rel="stylesheet" href="/project.css" />
+    <link rel="stylesheet" href="/chat.css" />
     <script defer src="/lucide.js"></script>
     <script type="module" src="/board.js"></script>
   </head>
@@ -27,11 +28,14 @@
           <i data-icon="Languages"></i><span>EN</span>
         </button>
         <button type="button" id="wb-badge" data-do="ac-changes" title="查看正式工程本地变更" data-en-title="View local changes" hidden></button>
+        <button class="control" id="chat-toggle" data-do="chat" title="聊聊需求" data-en-title="Discuss ideas" aria-pressed="false">
+          <i data-icon="MessagesSquare"></i><span data-en="Discuss ideas">聊聊需求</span><span data-help="chat" aria-hidden="true" title=""></span>
+        </button>
         <button class="control" id="center-toggle" data-do="center" title="Agent 控制中心" data-en-title="Agent Center" aria-pressed="false">
-          <i data-icon="PanelsTopLeft"></i><span data-en="Agent Center">Agent 控制中心</span>
+          <i data-icon="PanelsTopLeft"></i><span data-en="Agent Center">Agent 控制中心</span><span data-help="center" aria-hidden="true" title=""></span>
         </button>
         <button class="control" data-do="guide" title="Agent 接入" data-en-title="Connect an agent">
-          <i data-icon="SquareTerminal"></i><span data-en="Connect agent">Agent 接入</span>
+          <i data-icon="SquareTerminal"></i><span data-en="Connect agent">Agent 接入</span><span data-help="guide" aria-hidden="true" title=""></span>
         </button>
         <span class="rule"></span>
         <button class="flat" data-do="profile" id="profile" title="设置操作人名称" data-en-title="Set display name"></button>
@@ -74,6 +78,7 @@
       <div id="workspace" aria-live="polite"></div>
     </main>
     <main class="wrap" id="center" hidden></main>
+    <main id="chat" hidden></main>
     <div id="pop" hidden></div>
     <dialog id="panel" aria-labelledby="dialogTitle"></dialog>
     <dialog id="viewer"></dialog>

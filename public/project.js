@@ -1,4 +1,5 @@
 import { $, api, centerRequest, copy, esc, icon, panel, report, show, state, ticketNo, toast } from './ui.js';
+import { help } from './button-help.js';
 import { en, tr } from './i18n.js';
 import { agentGuide, taskPrompt } from './prompt.js';
 import { openCenter } from './center.js';
@@ -18,8 +19,8 @@ export function openProject() {
   show(tr('新建项目', 'Add project'), `
     <form class="content" data-kind="project" autocomplete="off">
       <div class="project-modes" role="group" aria-label="${tr('项目来源','Project type')}">
-        <button type="button" data-mode="new" aria-pressed="true">${icon('Sprout', 19)}${tr('全新项目', 'New game')}</button>
-        <button type="button" data-mode="existing" aria-pressed="false">${icon('FolderOpen', 19)}${tr('已有项目', 'Existing project')}</button>
+        <button type="button" data-mode="new" aria-pressed="true">${icon('Sprout', 19)}${tr('全新项目', 'New game')}${help('project-new')}</button>
+        <button type="button" data-mode="existing" aria-pressed="false">${icon('FolderOpen', 19)}${tr('已有项目', 'Existing project')}${help('project-existing')}</button>
       </div>
       <div class="setup-note" id="project-note"></div>
       <div id="project-brief">
@@ -43,7 +44,7 @@ export function openProject() {
       <label id="existing-name" hidden>${tr('看板名称', 'Board name')}${optional}
         <input name="alias" maxlength="64" placeholder="${tr('默认使用文件夹名称', 'Defaults to the folder name')}"></label>
       <div class="actions">
-        <button type="button" id="blank-project" class="link">${tr('仅建空白看板', 'Blank board only')}</button>
+        <button type="button" id="blank-project" class="link">${tr('仅建空白看板', 'Blank board only')}${help('project-blank')}</button>
         <span class="spacer"></span><button type="button" class="control" data-do="close">${tr('取消', 'Cancel')}</button>
         <button type="submit" class="primary"></button>
       </div>
@@ -75,7 +76,9 @@ export function openProject() {
         'Create a setup ticket for a playable prototype and team standards. Copy the prompt or dispatch an agent when ready.')
       : tr('直接关联工程目录，沿用现有文件和 docs/standards 中的制作标准。不会生成初始化需求。',
         'Link your project and reuse any standards in docs/standards. No setup ticket will be created.')) + '</span>';
-    form.querySelector('[type=submit]').textContent = fresh ? tr('创建并生成需求', 'Create setup ticket') : tr('接入项目', 'Link project');
+    form.querySelector('[type=submit]').innerHTML = fresh
+      ? tr('创建并生成需求', 'Create setup ticket') + help('project-new')
+      : tr('接入项目', 'Link project') + help('project-existing');
     (fresh ? form.elements.namedItem('name') : cwd).focus();
   };
   for (const button of form.querySelectorAll('[data-mode]')) button.onclick = () => setMode(button.dataset.mode);
@@ -150,7 +153,7 @@ function setupReady(project, ticket) {
         <textarea rows="9" readonly id="setup-prompt" spellcheck="false">${esc(prompt)}</textarea></label>
       <div class="actions">
         <button class="control" data-do="detail" data-id="${ticket.id}">${tr('查看初始化需求', 'Open ticket')}</button>
-        <button class="primary" id="copy-setup">${icon('Copy')}${tr('复制初始化提示词', 'Copy setup prompt')}</button>
+        <button class="primary" id="copy-setup">${icon('Copy')}${tr('复制初始化提示词', 'Copy setup prompt')}${help('project-copy')}</button>
       </div>
     </div>`, 'project-dialog');
   $('#copy-setup').onclick = () => copy(prompt).catch(report);

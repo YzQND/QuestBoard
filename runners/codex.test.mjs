@@ -12,8 +12,9 @@ const paused = error => error.pause && error.safe && !error.message.includes('pr
 
 function fixture(override = {}) {
   const calls = [], events = [];
-  let stopped = false, notify, callTool;
+  let stopped = false, notify, callTool, mcpPort;
   function transport(options) {
+    mcpPort = options.mcpPort;
     notify = options.notify;
     callTool = options.callTool;
     return {
@@ -38,6 +39,7 @@ function fixture(override = {}) {
     catalog: root => codexCatalog({ cwd: root }, transport),
     create: (lab = false, tools = [], selection = {}) => createDriver({ cwd, tools, ...selection }, lab, transport),
     get callTool() { return callTool; },
+    get mcpPort() { return mcpPort; },
     notify: (method, params) => notify(method, { threadId: 'test', ...params }),
     emit: (kind, text) => events.push({ kind, text }),
     sent: method => calls.find(c => c.method === method)?.params,
@@ -120,6 +122,30 @@ test('model and effort stay scoped to every phase and turn without changing the 
     f.notify('turn/completed', { turn: { id: 't', status: 'completed' } });
     await turn;
     assert.deepEqual(f.calls.filter(c => c.method.startsWith('config/')).map(c => c.method), ['config/read']);
+    await driver.close();
+  }
+});
+
+test('Codex applies only this phase’s UE port to its process and shell allowlist', async () => {
+  const legacy = { inherit: 'none', include_only: ['PATH', 'HOME'], set: { OTHER: 'private' } };
+  const filters = { filters: { PATH: 'include', HOME: 'include', 'SECRET*': 'exclude' } };
+  for (const [mcpPort, resume, policy] of [[4090, false, legacy], [4091, true, filters],
+    [4092, true, { filters: { 'SECRET*': 'exclude' } }], [null, true, legacy]]) {
+    const original = structuredClone(policy);
+    const f = fixture({ 'config/read': { config: { shell_environment_policy: policy } } });
+    const driver = await f.create(false, [], { mcpPort });
+    if (resume) await driver.resume({ id: 'test' });
+    else await driver.open();
+    assert.equal(f.mcpPort, mcpPort);
+    const { config } = f.sent(resume ? 'thread/resume' : 'thread/start');
+    for (const name of ['MCP_NATIVE_PORT', 'QB_MCP_PORT']) {
+      assert.equal(config['shell_environment_policy.set.' + name], mcpPort ? String(mcpPort) : undefined);
+      assert.equal(config['shell_environment_policy.filters.' + name], policy === filters ? 'include' : undefined);
+    }
+    assert.deepEqual(config['shell_environment_policy.include_only'],
+      policy === legacy && mcpPort ? ['PATH', 'HOME', 'MCP_NATIVE_PORT', 'QB_MCP_PORT'] : undefined);
+    assert.deepEqual(policy, original);
+    assert.doesNotMatch(JSON.stringify(config), /private/);
     await driver.close();
   }
 });
@@ -223,6 +249,49 @@ test('only the isolated lab has fixed instructions; production offers task reade
   assert.equal(g.callTool, undefined);
 });
 
+const chatResult = { ...result, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' };
+
+test('both Codex chat modes use native auto review and workspace writes on start and resume', async () => {
+  for (const chat of [{}, { instructions: 'Design only' }]) {
+    const f = fixture({ 'thread/start': chatResult, 'thread/resume': chatResult });
+    const tools = [{ name: 'create_ticket', description: 'Publish', inputSchema: { type: 'object' } }];
+    const driver = await f.create(false, tools, { chat });
+    const first = await driver.open({ readOnly: false });
+    const session = await driver.resume({ id: first.id, readOnly: false });
+    for (const params of [f.sent('thread/start'), f.sent('thread/resume')]) {
+      assert.equal(params.sandbox, 'workspace-write');
+      assert.equal(params.approvalPolicy, 'on-request');
+      assert.equal(params.approvalsReviewer, 'auto_review');
+      assert.deepEqual(params.runtimeWorkspaceRoots, [cwd]);
+      assert.deepEqual(params.config['sandbox_workspace_write.writable_roots'], []);
+      assert.equal(params.developerInstructions, chat.instructions);
+    }
+    assert.equal(f.sent('thread/start').dynamicTools[0].name, 'create_ticket');
+    assert.equal(f.sent('thread/resume').dynamicTools, undefined);
+    assert.equal(typeof f.callTool, 'function');
+    const url = 'data:image/png;base64,AQ==';
+    const turn = session.run('design', f.emit, [url]);
+    assert.deepEqual(f.sent('turn/start').input, [{ type: 'text', text: 'design' }, { type: 'image', url }]);
+    f.notify('item/agentMessage/delta', { delta: 'visible' });
+    f.notify('turn/completed', { turn: { id: 't', status: 'completed' } });
+    await turn;
+    assert.deepEqual(f.events, [{ kind: 'delta', text: 'visible' }]);
+    await driver.close();
+  }
+});
+
+test('Codex chat stops if the server changes the approval policy or reviewer', async () => {
+  for (const change of [{ approvalPolicy: 'never' }, { approvalsReviewer: 'user' }]) {
+    const mismatch = { ...chatResult, ...change };
+    const f = fixture({ 'thread/start': mismatch, 'thread/resume': mismatch });
+    const driver = await f.create(false, [], { chat: {} });
+    await assert.rejects(driver.open(), paused);
+    await assert.rejects(driver.resume({ id: 'test' }), paused);
+    assert.equal(f.sent('turn/start'), undefined);
+    await driver.close();
+  }
+});
+
 test('resume binds fresh image reader, suppresses bad URLs and discards interrupted tool results', async () => {
   const f = fixture();
   const gate = Promise.withResolvers();
@@ -287,6 +356,7 @@ test('phase changes verify read-only start, writable resume and read-only resume
     id = session.id;
     assert.equal(f.sent(method).sandbox, limited ? 'read-only' : 'workspace-write');
     assert.equal(f.sent(method).approvalPolicy, 'never');
+    assert.equal(f.sent(method).approvalsReviewer, undefined);
     assert.equal(f.sent(method).config.model_reasoning_effort, undefined);
     const turn = session.run('phase', f.emit);
     assert.ok(!Object.hasOwn(f.sent('turn/start'), 'sandboxPolicy'));

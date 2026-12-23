@@ -32,7 +32,7 @@ export function executable() {
 }
 
 export const claude = {
-  name: 'Claude Code', tools: true, nativeTools: true, images: true,
+  name: 'Claude Code', chat: true, tools: true, nativeTools: true, images: true,
   resume: true, phases: true, interrupt: true, steer: false, extraRoots: true,
   catalog() {
     executable();
@@ -41,44 +41,62 @@ export const claude = {
   create: options => claudeDriver(options, { command: executable() }),
 };
 
+function chatPrompt(id, text, images) {
+  const content = [{ type: 'text', text }];
+  for (const url of images) {
+    const [mime, data] = url.slice('data:'.length).split(';base64,');
+    content.push({ type: 'image', source: { type: 'base64', media_type: mime, data } });
+  }
+  return JSON.stringify({ type: 'user', session_id: id, parent_tool_use_id: null,
+    message: { role: 'user', content } }) + '\n';
+}
+
 // The CLI owns execution, permissions, login and session persistence.
 // Rebuild flags on every turn, including when resuming after a grant change.
-export function claudeDriver({ cwd, tools, model, effort }, { command, args = [] }) {
+export function claudeDriver({ cwd, tools, model, effort, mcpPort, chat }, { command, args = [] }) {
   if ((model && !aliases.includes(model)) || (effort && (!efforts.includes(effort) || !model || model === 'haiku')))
     throw fault(mismatch);
   const allowed = tools.map(t => prefix + t.name);
-  let transport, bridge, active = false, started = false, interrupted = false, closed;
+  let transport, bridge, opened = false, active = false, started = false, interrupted = false, closed;
 
   async function open(options, resume = false) {
     const id = resume ? options.id : randomUUID();
     const { readOnly = false, permissions = {} } = options;
     const { network = false, writableRoots = [] } = permissions;
-    if (closed || bridge || options.cwd !== cwd || typeof id !== 'string' || !uuid.test(id) ||
+    if (closed || opened || options.cwd !== cwd || typeof id !== 'string' || !uuid.test(id) ||
         typeof readOnly !== 'boolean' || typeof network !== 'boolean' || !Array.isArray(writableRoots) ||
         (readOnly && writableRoots.length) || writableRoots.some(p => typeof p !== 'string' || !isAbsolute(p) || p.includes('\0')))
       throw fault(mismatch);
-    bridge = toolBridge(tools.map(tool => ({ ...tool, _meta: { 'anthropic/maxResultSizeChars': 500000 } })),
-      () => active);
-    const relay = await bridge;
-    const config = { mcpServers: { questboard: { command: relay.command, args: relay.args } } };
+    opened = true;
     const web = ['WebFetch', 'WebSearch'];
-    const readers = ['Read', 'Glob', 'Grep', ...(network ? web : [])];
-    const flags = [...args, '-p', '--mcp-config', JSON.stringify(config),
-      '--output-format', 'stream-json', '--verbose', resume ? '--resume' : '--session-id', id];
-    if (readOnly) {
-      flags.push('--permission-mode', 'dontAsk', '--tools', ...readers, '--strict-mcp-config',
-        '--disable-slash-commands', '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false }));
-    } else {
-      // Keep the provider's default tool set. Edit approvals follow its working directories.
-      flags.push('--permission-mode', 'acceptEdits');
-      if (writableRoots.length) flags.push('--add-dir', ...writableRoots);
+    const limited = readOnly || !!chat;
+    const webEnabled = network && !chat;
+    const native = ['Read', 'Glob', 'Grep', ...(webEnabled ? web : [])];
+    if (chat && !readOnly) native.push('Edit', 'Write');
+    const flags = [...args, '-p', '--output-format', 'stream-json', '--verbose', resume ? '--resume' : '--session-id', id];
+    bridge = toolBridge(tools.map(tool => ({ ...tool, _meta: { 'anthropic/maxResultSizeChars': 500000 } })),
+      () => active, chat ? '' : undefined);
+    const relay = await bridge;
+    const env = { ENABLE_TOOL_SEARCH: 'false', ...relay.env };
+    const config = { mcpServers: { questboard: { command: relay.command, args: relay.args } } };
+    flags.push('--mcp-config', JSON.stringify(config));
+    if (chat) {
+      env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = '1';
+      flags.push('--input-format', 'stream-json', '--include-partial-messages');
+      if (chat.instructions) flags.push('--append-system-prompt', chat.instructions);
+      if (chat.attachments) flags.push('--add-dir', chat.attachments);
     }
-    flags.push('--allowedTools', ...allowed, ...(readOnly ? [] : ['Bash', 'PowerShell']), ...(network ? web : []));
-    if (!network) flags.push('--disallowedTools', ...web);
+    flags.push('--permission-mode', readOnly ? 'dontAsk' : 'acceptEdits');
+    if (limited) {
+      flags.push('--tools', ...native, '--strict-mcp-config',
+        '--disable-slash-commands', '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false }));
+    } else if (writableRoots.length) flags.push('--add-dir', ...writableRoots);
+    flags.push('--allowedTools', ...allowed, ...(limited ? [] : ['Bash', 'PowerShell']), ...(webEnabled ? web : []));
+    if (!webEnabled) flags.push('--disallowedTools', ...web);
     if (model) flags.push('--model', model);
     if (effort) flags.push('--effort', effort);
 
-    async function run(text, emit) {
+    async function run(text, emit, images = []) {
       if (closed || started) throw fault();
       started = true;
       const done = Promise.withResolvers();
@@ -90,12 +108,17 @@ export function claudeDriver({ cwd, tools, model, effort }, { command, args = []
           if (event.session_id !== id || !Array.isArray(event.tools) ||
               !allowed.every(tool => event.tools.includes(tool)) || event.tools.some(tool =>
                 typeof tool !== 'string' || (tool.startsWith(prefix) && !allowed.includes(tool)) ||
-                (readOnly && tool !== 'EndConversation' && !readers.includes(tool) && !allowed.includes(tool)))) {
+                (limited && tool !== 'EndConversation' && !native.includes(tool) && !allowed.includes(tool)))) {
             error = fault(mismatch);
           } else {
             initialized = active = true;
             emit('start', '已收到执行开始事件');
           }
+        }
+        if (chat && event.type === 'stream_event') {
+          const { delta, content_block: block } = event.event;
+          if (delta?.type === 'text_delta') emit('delta', delta.text);
+          if (block?.type === 'tool_use' && native.includes(block.name)) emit('tool', block.name);
         }
         if (event.type === 'result') {
           if (!initialized || event.session_id !== id || event.is_error || event.subtype !== 'success' ||
@@ -106,9 +129,10 @@ export function claudeDriver({ cwd, tools, model, effort }, { command, args = []
         if (error) { active = false; void transport.close().catch(() => done.resolve(null)); }
       }
       try {
-        transport = spawnLines({ command, args: flags, cwd, claude: true,
-          env: { ...relay.env, ENABLE_TOOL_SEARCH: 'false' }, onLine, onExit: code => done.resolve(code) });
-        transport.end(instructions + text);
+        const prompt = chat ? chatPrompt(id, text, images) : instructions + text;
+        transport = spawnLines({ command, args: flags, cwd, claude: true, mcpPort, env,
+          onLine, onExit: code => done.resolve(code) });
+        transport.end(prompt);
         const code = await done.promise;
         if (interrupted) return { status: 'interrupted' };
         if (error || code !== 0 || result === undefined) throw error || fault();

@@ -25,6 +25,7 @@ import {
   toast,
   copy,
 } from './ui.js';
+import { help } from './button-help.js';
 import { agentGuide, taskPrompt } from './prompt.js';
 import { bindStandards, selectedStandards } from './standards.js';
 
@@ -81,6 +82,17 @@ function previews() {
     )
     .join('');
 }
+export function readImage(file) {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type))
+    throw new Error(tr('请选择 PNG、JPG 或 WebP 图片', 'Choose a PNG, JPG or WebP image.'));
+  if (file.size > 8 * 1024 * 1024) throw new Error(tr('单张图片请控制在 8 MB 以内', 'Each image must be 8 MB or smaller.'));
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ src: reader.result, name: file.name });
+    reader.onerror = () => reject(new Error(tr('文件读取失败', 'Could not read this file.')));
+    reader.readAsDataURL(file);
+  });
+}
 async function attach(input) {
   const drop = $('#drop');
   if (!drop || !input.length) return;
@@ -91,19 +103,7 @@ async function attach(input) {
   drop.dataset.pending = pending + input.length;
   drop.classList.add('busy');
   try {
-    const next = await Promise.all(
-      [...input].map((file) => {
-        if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type))
-          throw new Error(tr('请选择 PNG、JPG 或 WebP 图片', 'Choose a PNG, JPG or WebP image.'));
-        if (file.size > 8 * 1024 * 1024) throw new Error(tr('单张图片请控制在 8 MB 以内', 'Each image must be 8 MB or smaller.'));
-        return new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve({ src: reader.result, name: file.name });
-          reader.onerror = () => reject(new Error(tr('文件读取失败', 'Could not read this file.')));
-          reader.readAsDataURL(file);
-        });
-      }),
-    );
+    const next = await Promise.all([...input].map(readImage));
     if (!drop.isConnected || !panel.open) return;
     files.push(...next);
     previews();
@@ -187,7 +187,7 @@ async function providerOptions(field, ticket) {
     const { providers, external: clients = [] } = await api('providers');
     if (!field.isConnected) return;
     const choices = [...providers];
-    if (!ticket?.version && !s.demo) {
+    if (!ticket?.version && !ticket?.historyDraft && !s.demo) {
       choices.push(...clients);
       if (!clients.some(p => p.id === 'mcp')) choices.push({ id: 'mcp', name: 'MCP' });
     }
@@ -206,12 +206,12 @@ async function providerOptions(field, ticket) {
     field.title = tr('暂时无法获取平台列表，保留原选择。', 'Provider list unavailable. Your current choice is unchanged.');
   }
 }
-export function editor(t) {
+export function editor(t, draft) {
   const cats = categoryOptions(s.tickets);
   const reason = t?.reopenReason;
   show(
-    t ? tr('编辑需求', 'Edit ticket') : tr('新建需求', 'New ticket'),
-    `<form class="content" data-kind="${t ? 'edit' : 'create'}">
+    draft ? tr('编辑草稿', 'Edit draft') : t ? tr('编辑需求', 'Edit ticket') : tr('新建需求', 'New ticket'),
+    `<form class="content" data-kind="${draft ? 'draft' : t ? 'edit' : 'create'}">
     <div class="context">${icon('Gamepad2')}${esc(projectLabel())}<span>·</span>${esc(actorLabel(s.user))}</div>
     <label>${tr('标题', 'Title')} <input maxlength="160" name="title" value="${esc(ticketText(t?.title || ''))}" ${reason ? '' : 'autofocus'} required placeholder="${tr('简明描述要解决的问题', 'Summarize the issue or goal')}"></label>
     <div class="fields ticket-fields">
@@ -223,18 +223,19 @@ export function editor(t) {
             `<option value="${k}" ${(t?.priority || s.filters.priority || 'P2') === k ? 'selected' : ''}>${k} · ${v}</option>`,
         )
         .join('')}</select></label>
-      <label>${tr('Agent 平台', 'Agent provider')}<select name="provider" disabled>
+      <label ${draft ? 'hidden' : ''}>${tr('Agent 平台', 'Agent provider')}<select name="provider" disabled>
         <option>${esc(t?.provider ? providerName(t.provider) : tr('不限平台', 'Any provider'))}</option>
       </select></label>
     </div>
     ${reason ? reasonField(reason) + images(t.reopenImages || []) : ''}
     <label>${reason ? tr('原需求描述', 'Original description') : tr('需求描述', 'Description')}<textarea name="description" rows="4" maxlength="20000" required placeholder="${tr('描述当前问题、期望效果与需要保留的行为…', 'Describe the issue, the desired result and what should stay the same…')}">${esc(ticketText(t?.description || ''))}</textarea></label>
     <label>${tr('验收标准', 'Acceptance criteria')} <small>${tr('选填', 'Optional')}</small><textarea name="acceptance" rows="2" maxlength="20000" placeholder="${tr('怎样验证需求已完成？', 'How should the result be verified?')}">${esc(ticketText(t?.acceptance || ''))}</textarea></label>
-    ${images(t?.images || [])}${uploader(reason ? tr('追加原需求参考图', 'Add references to the original ticket') : t ? tr('追加参考图', 'Add references') : tr('参考图', 'Reference images'))}
-    ${actions(t ? tr('保存修改', 'Save changes') : tr('创建需求', 'Create ticket'), t)}
+    ${draft ? draft.choices : images(t?.images || []) + uploader(reason ? tr('追加原需求参考图', 'Add references to the original ticket') : t ? tr('追加参考图', 'Add references') : tr('参考图', 'Reference images'))}
+    ${actions(draft ? tr('保存草稿', 'Save draft') : t ? tr('保存修改', 'Save changes') : tr('创建需求', 'Create ticket'), !draft && t)}
   </form>`,
   );
-  providerOptions(panel.querySelector('select[name=provider]'), t);
+  if (draft) panel.querySelector('form')._draft = draft;
+  else providerOptions(panel.querySelector('select[name=provider]'), t);
 }
 function composer(kind) {
   const verify = kind === 'submit';
@@ -261,27 +262,29 @@ function composer(kind) {
 function controls(t) {
   if (t.dispatchStatus)
     return `<button class="primary" data-do="ac-open" data-id="${t.id}">${icon('PanelsTopLeft')}${tr('查看执行任务', 'View job')}</button>`;
-  const versions = `<button class="control" data-do="ac-work" data-id="${t.id}">${icon('GitBranch')}${tr('工程与版本', 'Project & versions')}</button>`;
-  if (t.version && t.status === 'open')
-    return `<button class="control" data-do="edit">${tr('编辑', 'Edit')}</button>${versions}
-      <button class="primary" data-do="ac-dispatch" data-id="${t.id}">${icon('Bot')}${tr('分派任务', 'Dispatch')}</button>`;
+  const versions = `<button class="control" data-do="ac-work" data-id="${t.id}">${icon('GitBranch')}${tr('工程与版本', 'Project & versions')}${help('wb-view')}</button>`;
+  if ((t.version || t.historyDraft) && t.status === 'open')
+    return `<button class="control" data-do="edit">${tr('编辑', 'Edit')}</button>${t.version ? versions : ''}
+      <button class="primary" data-do="ac-dispatch" data-id="${t.id}">${icon('Bot')}${tr('分派任务', 'Dispatch')}${help('ac-dispatch')}</button>`;
   if (t.version && t.status === 'review') {
-    const locked = ['testing','preparing','loading','checking','publishing','fixing'].includes(t.version.state);
+    const locked = t.version.operation || ['testing','preparing','loading','checking','publishing','fixing'].includes(t.version.state);
+    const view = t.version.buildPending ? tr('查看并重试主工程编译', 'Review and retry main build') : tr('查看合入进度', 'View integration');
     return (locked ? '' : `<button class="control" data-do="reopen">${tr('退回修改', 'Request changes')}</button>`) +
-      `<button class="primary" data-do="ac-work" data-id="${t.id}">${icon('GitBranch')}${tr('查看合入进度', 'View integration')}</button>`;
+      `<button class="primary" data-do="ac-work" data-id="${t.id}">${icon('GitBranch')}${view}${t.version.buildPending ? '' : help('wb-view')}</button>`;
   }
   if (t.status === 'open')
     return `<button class="control" data-do="edit">${tr('编辑', 'Edit')}</button>
-    <button class="control" data-do="claim" title="${tr('使用当前浏览器身份接单', 'Claim with your browser identity')}">${tr('我来接单', 'Claim')}</button>
-    ${external(t.provider) ? '' : `<button class="control" data-do="ac-dispatch" data-id="${t.id}">${icon('Bot')}${tr('分派任务', 'Dispatch')}</button>`}
-    <button class="primary" data-do="delegate" title="${tr('复制这条需求的接单指令', 'Copy the prompt for this ticket')}">${icon('Copy')}${t.kind === 'setup' ? tr('复制初始化提示词', 'Copy setup prompt') : tr('复制给 Agent', 'Copy for agent')}</button>`;
+    <button class="control" data-do="claim" title="${tr('使用当前浏览器身份接单', 'Claim with your browser identity')}">${tr('我来接单', 'Claim')}${help('claim')}</button>
+    ${external(t.provider) ? '' : `<button class="control" data-do="ac-dispatch" data-id="${t.id}">${icon('Bot')}${tr('分派任务', 'Dispatch')}${help('ac-dispatch')}</button>`}
+    <button class="primary" data-do="delegate" title="${tr('复制这条需求的接单指令', 'Copy the prompt for this ticket')}">${icon('Copy')}${t.kind === 'setup' ? tr('复制初始化提示词', 'Copy setup prompt') : tr('复制给 Agent', 'Copy for agent')}${help('delegate')}</button>`;
   if (t.status === 'active') {
     if (t.agent !== s.user || !localStorage.getItem(tokenKey(t)))
       return `<small>${tr('由接单端更新进度和提交成果', 'Only the claimant can update progress or submit work.')}</small>`;
     return `<button class="flat" data-do="release">${tr('释放', 'Release')}</button><button class="control" data-do="heartbeat">${tr('续期', 'Renew')}</button>
-      <button class="control" data-do="progress">${tr('更新进度', 'Update progress')}</button><button class="primary" data-do="submit">${tr('提交成果', 'Submit work')}</button>`;
+      <button class="control" data-do="progress">${tr('更新进度', 'Update progress')}${help('progress')}</button><button class="primary" data-do="submit">${tr('提交成果', 'Submit work')}</button>`;
   }
-  return `<button class="control" data-do="reopen">${t.status === 'review' ? tr('退回修改', 'Request changes') : tr('重新打开', 'Reopen')}</button>
+  return `${t.hasHistory ? `<button class="control" data-do="ac-history" data-id="${t.id}">${icon('History')}${tr('需求历史', 'Ticket history')}${help('wb-history-ticket')}</button>` : ''}
+    <button class="control" data-do="reopen">${t.status === 'review' ? tr('退回修改', 'Request changes') : tr('重新打开', 'Reopen')}</button>
     ${t.status === 'review' ? `<button class="primary" data-do="accept">${icon('Check')}${tr('验收通过', 'Accept')}</button>` : ''}`;
 }
 function result(event) {
@@ -299,7 +302,11 @@ function draw(t) {
     <div class="meta">${category(t.category)}${priority(t.priority)}${assignment(t)}
       ${t.leaseUntil && !t.dispatchStatus ? `<small id="lease">${tr('租约剩余', 'Claim expires in')} ${remaining(t)}</small>` : ''}</div>
     <small>${esc(actorLabel(t.creator))} ${tr('创建于', '·')} ${when(t.createdAt)} · ${esc(projectLabel())}${t.provider ? ` · ${tr('Agent 平台', 'Provider')} · ${esc(providerName(t.provider))}` : ''}</small>
-    ${editable && external(t.provider) ? `<p class="ac-alert">${tr('等待外部 Agent 通过 MCP 接单。要改为看板分派，请编辑需求并切换平台。', 'Waiting for an external agent to claim this ticket via MCP. To dispatch from the board, edit the ticket and change its provider.')}</p>` : ''}
+    ${t.origin ? `<p><button class="link" data-do="chat" data-id="${t.origin.chat}" data-turn="${t.origin.turn}">${icon('MessagesSquare')}${tr('查看设计对话', 'View design chat')}${help('origin')}</button>
+      ${t.origin.suggested.length ? tr(' · 建议前置需求 ', ' · Suggested prerequisites ') + t.origin.suggested.map(ticketNo).join(', ') : ''}</p>` : ''}
+    ${editable && !t.version && external(t.provider) ? `<p class="ac-alert">${tr('等待外部 Agent 通过 MCP 接单。要改为看板分派，请编辑需求并切换平台。', 'Waiting for an external agent to claim this ticket via MCP. To dispatch from the board, edit the ticket and change its provider.')}</p>` : ''}
+    ${t.version?.buildPending ? `<p class="ac-alert">${tr('改动已合入，主工程编译尚未通过。此需求仍占用一个 Agent 名额。可在「工程与版本」重试编译，或分派返工修复代码。', 'Merged. The main project build is pending and this ticket still holds an agent slot. Retry the build in Project & versions or dispatch a revision to fix the code.')}</p>` : ''}
+    ${editable && t.historyDraft ? `<p class="ac-alert">${tr('请在控制中心手动分派冲突协调需求。Agent 交付后，请复核所有差异，独立验证并手动合入。', 'Dispatch this conflict ticket manually in Agent Center. Review every change the agent delivers, verify separately and merge manually.')}</p>` : ''}
     ${t.version?.source ? `<p class="ac-alert">${tr('合并需求 · 关联', 'Merge ticket · Linked to')} <button class="link" data-do="detail" data-id="${t.version.source}">${ticketNo(t.version.source)}</button></p>` : ''}
     ${t.version?.repairTicket ? `<p class="ac-alert">${tr('等待合并协调', 'Awaiting conflict resolution in')} <button class="link" data-do="detail" data-id="${t.version.repairTicket}">${ticketNo(t.version.repairTicket)}</button></p>` : ''}
     ${reopen ? `<section class="rework">
@@ -309,7 +316,7 @@ function draw(t) {
     <h3>${reopen ? tr('原需求描述', 'Original description') : tr('需求描述', 'Description')}</h3><p>${esc(ticketText(t.description))}</p>
     ${images(t.images)}
     ${t.acceptance ? `<h3>${tr('验收标准', 'Acceptance criteria')}</h3><p>${esc(ticketText(t.acceptance))}</p>` : ''}
-    ${editable ? `<div class="standards" data-copy role="group" aria-label="${tr('手动接单制作标准', 'Standards for manual claims')}" hidden></div>` : ''}
+    ${editable && !t.version && !t.historyDraft ? `<div class="standards" data-copy role="group" aria-label="${tr('手动接单制作标准', 'Standards for manual claims')}" hidden></div>` : ''}
     ${delivery ? `<section class="delivery"><h3>${tr('交付结果', 'Delivery')}</h3>${result(delivery)}</section>` : ''}
     <h3>${tr('动态记录', 'Activity')}</h3>
     <div class="history">${[...t.events]
@@ -325,7 +332,7 @@ function draw(t) {
       <span class="spacer"></span>${controls(t)}</div>`,
     'detail',
   );
-  if (editable && !t.version) bindStandards(panel, t.project, t.category);
+  if (editable && !t.version && !t.historyDraft) bindStandards(panel, t.project, t.category);
 }
 export function resetPanel() {
   ++detailRequest;
@@ -404,7 +411,7 @@ export function guide() {
     `<div class="content guide"><div class="context">${icon('Gamepad2')}${esc(projectLabel() || tr('请先创建项目', 'Create a project first'))} · ID ${s.project}</div>
     <p>${tr('把接单指令交给能访问本机服务的 Agent。每个 Agent 使用独立名称，一次领取一条需求。', 'Send the instructions to an agent with access to this local server. Each agent should use a unique name and claim one ticket at a time.')}</p>
     <div class="scope"><select id="scope" aria-label="${tr('接单范围', 'Claim scope')}"><option value="">${tr('全部分类', 'All categories')}</option>${options(scopes, s.filters.category, categoryLabel)}</select>
-      <button class="primary" data-do="instructions" ${s.project ? '' : 'disabled'}>${icon('Copy')}${tr('复制接单指令', 'Copy instructions')}</button></div>
+      <button class="primary" data-do="instructions" ${s.project ? '' : 'disabled'}>${icon('Copy')}${tr('复制接单指令', 'Copy instructions')}${help('instructions')}</button></div>
     <div class="standards" data-copy role="group" aria-label="${tr('手动接单制作标准', 'Standards for manual claims')}" hidden></div>
     <h3>${tr('MCP 接单', 'Claim via MCP')}</h3><p>${tr('在外部 Agent 中将下列命令配置为本地 stdio 服务，工作目录为 QuestBoard。用独立名称替换 Art-01。命名平台和单条需求配置见 docs/MCP.md。', 'Configure the command below as a local stdio server in your agent, with QuestBoard as the working folder. Replace Art-01 with a unique name. See docs/MCP.md for named providers and ticket scope.')}</p>
     <pre>node mcp.mjs --project ${s.project} --actor Art-01</pre>
@@ -465,6 +472,7 @@ export async function submitForm(form) {
     }
   }
   // An adapter may have been removed. Editing ticket text should not require registering it again.
+  if (kind === 'draft') return form._draft.save(payload, new FormData(form));
   if (kind === 'edit' && payload.provider === current?.provider) delete payload.provider;
   if (en && kind === 'edit' && current) {
     // Editing a different field must not write translated sample copy into storage.

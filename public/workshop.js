@@ -2,8 +2,10 @@ import { en, tr, message as localize, channelLabel } from './i18n.js';
 import {
   $, ticketText, esc, icon, state as s, when, ticketNo, panel, show, copy, toast, centerRequest as request,
 } from './ui.js';
+import { help } from './button-help.js';
 
 const labels = {
+  reversing: [tr('准备改动', 'Preparing changes'), 'violet'],
   editing: [tr('任务分支', 'Task branch'), 'blue'], waiting: [tr('等待组合', 'Waiting'), 'gray'], preparing: [tr('组合中', 'Preparing'), 'violet'],
   ready: [tr('待验证', 'Ready to verify'), 'blue'], loading: [tr('载入中', 'Loading'), 'violet'], testing: [tr('验证中', 'Verifying'), 'violet'],
   checking: [tr('核验中', 'Checking'), 'violet'], attention: [tr('待复核', 'Review required'), 'amber'], passed: [tr('待合入', 'Ready to merge'), 'teal'], publishing: [tr('合入中', 'Merging'), 'violet'],
@@ -11,13 +13,22 @@ const labels = {
   returned: [tr('已退回', 'Returned'), 'amber'], abandoned: [tr('已撤回', 'Withdrawn'), 'gray'], canceled: [tr('已停止', 'Stopped'), 'gray'],
   empty: [tr('无文件变更', 'No file changes'), 'gray'], superseded: [tr('已接续', 'Superseded'), 'gray'],
 };
+const slotStages = {
+  running: [tr('执行中', 'Running'), 'blue'], resources: [tr('等待资源', 'Waiting for resources'), 'amber'],
+  held: [tr('待处理', 'On hold'), 'amber'],
+  returned: [tr('待返工', 'Rework pending'), 'amber'], building: [tr('主工程编译中', 'Building main project'), 'violet'],
+  buildFailed: [tr('主工程编译失败', 'Main build failed'), 'red'],
+};
+export const slotStage = stage => slotStages[stage] ?? labels[stage] ?? [tr('处理中', 'In progress'), 'gray'];
 const closed = v => ['merged', 'abandoned', 'empty', 'canceled', 'superseded'].includes(v.state);
+const building = item => item.mainBuild?.state === 'running';
+const pendingDelivery = item => !closed(item) || item.canRetryBuild || building(item);
 const tag = v => {
-  const [name, color] = labels[v.state] || [v.state, 'gray'];
+  const [name, color] = building(v) ? slotStage('building') : v.canRetryBuild ? slotStage('buildFailed') : labels[v.state] || [v.state, 'gray'];
   return `<span class="ac-tag ${color}">${esc(name)}</span>`;
 };
-const btn = (action, text, glyph, data = '', type = 'control') =>
-  `<button type="button" class="${type}" data-do="wb-${action}" ${data}>${glyph ? icon(glyph) : ''}${text}</button>`;
+const btn = (action, text, glyph, data = '', type = 'control', hint = action) =>
+  `<button type="button" class="${type}" data-do="wb-${action}" ${data}>${glyph ? icon(glyph) : ''}${text}${help('wb-' + hint)}</button>`;
 const primary = (action, text, glyph, data) => btn(action, text, glyph, data, 'primary');
 const pathAttr = path => `data-path="${esc(path)}"`;
 const link = id => `<button class="link" data-do="detail" data-id="${id}">${ticketNo(id)}</button>`;
@@ -28,7 +39,7 @@ const empty = (glyph, title, note) => `<div class="wb-empty">${icon(glyph, 27)}<
 const upper = path => path.toUpperCase().replaceAll('\\', '/');
 let view;
 export function resetWork(ticket, tab = 'deliveries') {
-  view = { tab, ticket, selected: new Map(), seq: 0, treeSeq: 0, items: [], locks: [] };
+  view = { tab, ticket, historyTicket: ticket, selected: new Map(), seq: 0, treeSeq: 0, items: [], locks: [] };
 }
 let checking = 0;
 export async function checkLocalChanges(project) {
@@ -44,7 +55,7 @@ export async function checkLocalChanges(project) {
   if (checking !== current || s.project !== project.id || showing()) return;
   badge.dataset.project = project.id;
   badge.hidden = result?.total === 0;
-  badge.innerHTML = icon('FileDiff') + `<span>${tr('本地变更', 'Local changes')}</span>` + (result?.total ?? tr('待检查', 'Pending'));
+  badge.innerHTML = icon('FileDiff') + `<span>${tr('本地变更', 'Local changes')}</span>` + (result?.total ?? tr('待检查', 'Pending')) + help('wb-changes');
 }
 const api = (v, action, payload = {}) =>
   request('/work/' + action, { project: v.project, cwd: v.cwd, actor: s.user, ...payload });
@@ -57,41 +68,63 @@ function holder(v, path) {
   });
 }
 
+const needsSync = (v, item) => item.operation && item.state === 'passed' && item.plan?.candidate && v.scan?.head === item.plan.candidate;
+const syncLabel = tr('重试合入并同步记录', 'Retry merge and sync records');
+const reviewLabel = tr('复核 Agent 协调差异', 'Review agent resolution');
+
+function deliveryHint(action, item) {
+  if (action === 'fail' && !item.operation) return item.repairOf ? 'regression' : 'create-repair';
+  if (action === 'withdraw' && item.operation) return 'withdraw-history';
+  return action;
+}
+
 function actions(v, item, stale) {
   const { state, repairTicket, repairOf, ticket, interrupted } = item;
+  if (needsSync(v, item))
+    return `<div class="wb-actions">${primary('publish', syncLabel, 'RefreshCw')}</div>`;
   const buttons = [];
   const automatic = v.automatic && !v.paused && !item.manualOnly && !interrupted && !item.reason;
-  if (item.awaitingAcceptance)
+  if (item.canRetryBuild && !building(item)) {
+    buttons.push(primary('retry-build', tr('重试主工程编译', 'Retry main build'), 'RefreshCw'));
+    buttons.push(`<button class="control" data-do="detail" data-id="${ticket}">${tr('查看需求', 'View ticket')}</button>`);
+  } else if (item.awaitingAcceptance && !building(item))
     buttons.push(`<button class="primary" data-do="detail" data-id="${ticket}">${tr('查看待验收需求', 'Review ticket')}</button>`);
-  if (closed(item) && item.task && !item.attached && !item.retiredAt && item.cacheCleanup?.state !== 'running')
+  if (v.historyEnabled && item.merged)
+    buttons.push(historyLink(item.ticket));
+  if (!pendingDelivery(item) && item.task && !item.attached && !item.retiredAt && !item.pinned && item.cacheCleanup?.state !== 'running')
     buttons.push(btn('retire', tr('回收干净工作区', 'Remove clean workspace'), 'FolderMinus'));
   if (state === 'editing') buttons.push(`<button class="control" data-do="ac-open" data-id="${ticket}">${tr('查看执行任务', 'View job')}</button>`);
-  if (state === 'returned') buttons.push(`<button class="primary" data-do="ac-dispatch" data-id="${ticket}">${tr('重新分派', 'Dispatch again')}</button>`);
+  if (state === 'returned') buttons.push(`<button class="primary" data-do="ac-dispatch" data-id="${ticket}">${tr('重新分派', 'Dispatch again')}${help('ac-dispatch')}</button>`);
   if (state === 'fixing') buttons.push(`<button class="primary" data-do="detail" data-id="${repairTicket}">${tr('查看合并需求', 'View merge ticket')} ${ticketNo(repairTicket)}</button>`);
-  if (state === 'attention' && !stale) buttons.push(primary('confirm-scope', tr('复核修复范围', 'Review fix scope'), 'FileCheck'));
+  if (state === 'attention' && !stale)
+    buttons.push(primary('confirm-scope', item.operation ? reviewLabel : tr('复核修复范围', 'Review fix scope'), 'FileCheck'));
   if (state === 'ready' && !stale && !automatic) buttons.push(primary('load', tr('载入验证区', 'Load for verification'), 'Play', v.lane ? `disabled title="${tr('验证区正在使用', 'Verification workspace in use')}"` : ''));
   if (state === 'testing') {
     if (!interrupted) {
       if (v.hasValidator) buttons.push(primary('check', tr('运行验证程序', 'Run validator'), 'Play'));
       buttons.push(btn('pass', tr('登记通过', 'Mark as passed'), 'Check', '', v.hasValidator ? 'control' : 'primary'),
-        btn('fail', repairOf ? tr('登记回归', 'Report regression') : tr('回归转合并需求', 'Create merge ticket'), 'GitMerge'));
+        btn('fail', item.operation ? tr('验证失败', 'Fail verification') : repairOf ? tr('登记回归', 'Report regression') : tr('回归转合并需求', 'Create merge ticket'),
+          'GitMerge', '', 'control', deliveryHint('fail', item)));
     }
     buttons.push(btn('release', tr('释放验证区', 'Release workspace'), 'Square'));
   }
   if (state === 'passed' && !automatic && (!stale || v.scan?.head === item.plan.candidate)) {
     buttons.push(primary('publish', v.automatic == null ? tr('验收并合入', 'Accept & merge') : item.reason ? tr('重试合入', 'Retry merge') : tr('合入正式分支', 'Merge to target'), 'GitMerge'));
   }
-  if (['ready', 'passed', 'attention', 'blocked'].includes(state) && (!automatic || stale || ['attention', 'blocked'].includes(state)))
+  if ((!item.operation || item.task) && ['ready', 'passed', 'attention', 'blocked'].includes(state) && (!automatic || stale || ['attention', 'blocked'].includes(state)))
     buttons.push(btn('retry', tr('重新组合', 'Rebuild candidate'), 'RefreshCw', '', stale || state === 'blocked' ? 'primary' : 'control'));
-  if (!repairOf && ['ready', 'passed', 'blocked', 'returned', 'fixing', 'waiting'].includes(state))
-    buttons.push(btn('withdraw', tr('撤回交付', 'Withdraw delivery'), null, '', 'flat danger'));
+  if ((!repairOf && ['ready', 'passed', 'blocked', 'returned', 'fixing', 'waiting'].includes(state)) ||
+      (item.operation && state === 'attention'))
+    buttons.push(btn('withdraw', tr('撤回交付', 'Withdraw delivery'), null, '', 'flat danger', deliveryHint('withdraw', item)));
   return buttons.length ? `<div class="wb-actions">${buttons.join('')}</div>` : '';
 }
 
 function cacheNote(v, { cacheCleanup: cache, retiredAt }) {
   if (!cache || retiredAt) return '';
-  const waiting = v.paused ? tr('调度已暂停，恢复后在项目空闲时清理编译缓存。', 'The scheduler is paused. Build caches will be cleared once it resumes and the project is idle.') : tr('等待项目空闲后自动清理编译缓存。', 'Build caches will be cleared when the project is idle.');
-  let message = cache.state === 'running' ? tr('正在清理编译缓存…', 'Clearing build caches…') : localize(cache.message);
+  const waiting = v.paused
+    ? tr('调度已暂停，恢复后在项目空闲时清理编译缓存和调试符号（.pdb）。', 'Scheduling is paused. Build caches and debug symbols (.pdb) will be cleared once scheduling resumes and the project is idle.')
+    : tr('项目空闲后自动清理编译缓存和调试符号（.pdb）。', 'Build caches and debug symbols (.pdb) will be cleared when the project is idle.');
+  let message = cache.state === 'running' ? tr('正在清理编译缓存和调试符号（.pdb）…', 'Clearing build caches and debug symbols (.pdb)…') : localize(cache.message);
   if (cache.state === 'pending') {
     message = waiting;
     if (cache.retryAt) {
@@ -115,9 +148,11 @@ function delivery(v, item) {
     <div class="wb-bar">${link(ticket)}${tag(item)}${repairOf ? `<span>${tr('原交付', 'Original delivery')} ${link(repairOf)}</span>` : ''}
       <time>${when(item.updated)}</time></div>
     <h2>${esc(ticketText(title))}</h2>
+    ${item.operation ? `<p class="wb-hint">${operationNote(item.operation)} ${operationHint(v, item)}</p>` : ''}
     ${item.merged && item.repairTicket ? `<p class="wb-hint">${tr(`已通过合并需求 ${link(item.repairTicket)} 一并合入`, `Merged with ticket ${link(item.repairTicket)}`)}</p>` : ''}
-    ${item.mainBuild?.state === 'running' ? `<p class="wb-hint">${tr('代码已合入，正在编译主工程，请稍候。', 'Merged. Building the main project…')}</p>` : ''}
+    ${building(item) ? `<p class="wb-hint">${tr('代码已合入，正在编译主工程，请稍候。', 'Merged. Building the main project…')}</p>` : ''}
     ${item.mainBuild?.message ? `<p class="${item.mainBuild.state === 'succeeded' ? 'wb-hint' : 'ac-alert'}">${esc(localize(item.mainBuild.message))}</p>` : ''}
+    ${item.canRetryBuild && !building(item) ? `<p class="wb-hint">${tr('提交已经合入，仍占用 Agent 名额。排查编译日志后可重试当前主线的编译。若需修改代码，请在原需求中发起返工。', 'Already merged. The agent slot remains reserved. Check the build log and retry the current target build. Request changes on the original ticket if code changes are needed.')}</p>` : ''}
     ${item.awaitingAcceptance && (!item.mainBuild || item.mainBuild.state === 'succeeded') ? `<p class="wb-hint">${tr('改动已进入正式工程。确认效果后，在待验收区点「验收通过」。', 'Changes have been merged. Verify the result, then select “Accept” on the review card.')}</p>` : ''}
     ${task ? `<div class="wb-refs">
       <div>${tr('任务提交', 'Task commit')}<b>${hash(tip || task.head)}</b></div>
@@ -127,7 +162,9 @@ function delivery(v, item) {
     ${v.paused && (state === 'waiting' || (v.automatic && !item.manualOnly && !reason && ['ready','passed'].includes(state))) ? `<p class="ac-alert">${tr('调度已暂停，自动处理将在开启后继续。', 'Scheduling is paused. Enable it to resume automatic processing.')}</p>` : ''}
     ${v.automatic && !v.paused && !item.manualOnly && !stale && !reason && ['ready','passed'].includes(state) ?
       `<p class="wb-hint">${state === 'ready' ? tr(`等待${v.channel}空闲后自动载入并检查候选版本。`, `Waiting for the ${v.channel} to load and check the candidate automatically.`) : tr('等待自动合入正式分支。', 'Waiting to merge into the target branch.')}</p>` : ''}
-    ${stale && v.scan.head !== plan.candidate ? `<p class="ac-alert">${tr('正式分支已变化。请核对主线后重新组合并验证。', 'The target branch changed. Check it, rebuild the candidate and verify again.')}</p>` : ''}
+    ${stale && v.scan.head !== plan.candidate ? `<p class="ac-alert">${item.operation
+      ? tr('主线已变化，请撤回本次交付并重新预览。', 'The target changed. Withdraw this delivery and preview again.')
+      : tr('正式分支已变化。请核对主线后重新组合并验证。', 'The target branch changed. Check it, rebuild the candidate and verify again.')}</p>` : ''}
     ${state === 'ready' && v.lane ? `<p class="ac-alert">${tr(`验证通道正由 ${ticketNo(v.lane.ticket)} 使用。`, `Ticket ${ticketNo(v.lane.ticket)} is using the verification slot.`)}</p>` : ''}
     ${reason ? `<p class="ac-alert wb-note">${esc(localize(reason))}</p>` : ''}
     ${plan?.resolution ? `<h3>${tr('合并 Agent 的单独改动', 'Merge agent changes')}</h3><div class="wb-scroll">${plan.resolution.touched.map(path => {
@@ -141,6 +178,7 @@ function delivery(v, item) {
       <p class="wb-note">${item.mainBuild && evidence.method === 'checkout' ? tr('合入前的验证区记录 · ', 'Pre-merge verification · ') : ''}${esc(evidence.method === 'checkout' ? localize(evidence.note) : evidence.note)}</p></section>` : ''}
     ${state === 'passed' && v.scan?.total ? `<p class="ac-alert">${tr('正式工程有本地变更。若刚才合入中断，请先与候选版本核对，勿直接提交或丢弃。', 'The main project has local changes. If a merge was interrupted, compare them with the candidate before committing or discarding.')}</p>` : ''}
     ${actions(v, item, stale)}
+    ${item.pinned ? `<p class="wb-hint">${icon('Pin')} ${tr('已永久保留工作区', 'Workspace pinned')}</p>` : ''}
     ${item.retiredAt ? `<h3>${tr('已回收工作区 · 保留分支', 'Workspace removed · Branch retained')}</h3>${pathCopy(task.name)}` :
       task ? `<h3>${tr('任务工作区', 'Task workspace')}</h3>${pathCopy(task.path)}` : ''}
     ${cacheNote(v, item)}
@@ -152,8 +190,8 @@ function delivery(v, item) {
 }
 
 function deliveries(v) {
-  const active = v.items.filter(i => !closed(i));
-  const last = v.items.filter(closed);
+  const active = v.items.filter(pendingDelivery);
+  const last = v.items.filter(i => !pendingDelivery(i));
   const row = i => `<button type="button" class="ac-job" data-do="wb-select" data-job="${i.job}" aria-pressed="${i.job === v.job}">
     <span><span class="num">${ticketNo(i.ticket)}</span>${tag(i)}<time>${when(i.updated)}</time></span>
     <b>${esc(ticketText(i.title))}</b><span>${icon('GitCommitHorizontal', 14)}${short(i.tip || i.task?.head)}</span></button>`;
@@ -161,6 +199,124 @@ function deliveries(v) {
     ${active.map(row).join('') || `<p class="wb-hint">${tr('暂无待处理交付', 'No pending deliveries')}</p>`}
     ${last.length ? `<div class="ac-section">${tr('最近记录', 'Recent activity')}</div>${last.map(row).join('')}` : ''}</aside>
     <section class="ac-card" id="wb-item">${delivery(v, v.items.find(i => i.job === v.job))}</section></div>`;
+}
+
+const historyLink = ticket => btn('history-ticket', tr('需求历史', 'Ticket history'), 'History', `data-id="${ticket}"`);
+const jobList = jobs => jobs.map(id => '#' + id).join(tr('、', ', '));
+const undoLabels = {
+  latest: tr('撤销最近一轮', 'Undo latest'),
+  all: tr('撤销整个需求', 'Undo entire ticket'),
+  job: tr('撤销本轮', 'Undo this delivery'),
+  redo: tr('恢复改动', 'Redo'),
+};
+const previewButton = (ticket, mode, job, label = undoLabels[mode]) =>
+  btn('preview', label, mode === 'redo' ? 'Redo2' : 'Undo2',
+    `data-mode="${mode}" data-id="${ticket}"` + (job ? ` data-job="${job}"` : ''));
+
+function operationHint(v, item) {
+  if (closed(item)) return '';
+  if (needsSync(v, item)) return tr('正式分支已指向候选提交。请重试合入以同步看板记录。', 'The target branch already points to this candidate. Retry the merge to sync board records.');
+  if (item.state === 'attention')
+    return tr('请逐项复核 Agent 处理冲突后的全部差异，确认没有覆盖后续修改，再独立验证并手动合入。', 'Review every change in the agent resolution. Check that later edits are intact, then verify separately and merge manually.');
+  return tr('请手动载入验证区，确认编译、功能与后续需求均正常后再合入。', 'Load the verification workspace manually. Check the build, functionality and later changes before merging.');
+}
+
+function operationNote({ kind, ticket, jobs }) {
+  const verb = kind === 'undo' ? tr('撤销', 'Undo') : tr('恢复', 'Redo');
+  return `${verb} ${link(ticket)} · ${tr('执行记录', 'Jobs')} ${jobList(jobs)}`;
+}
+
+function spaceLabel(bytes) {
+  if (bytes >= 2 ** 30) return (bytes / 2 ** 30).toFixed(2) + ' GiB';
+  if (bytes >= 2 ** 20) return (bytes / 2 ** 20).toFixed(1) + ' MiB';
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
+  return bytes + ' B';
+}
+
+function workspaceStatus(item, retention, paused) {
+  const { recycle, retiredAt, pinned, acceptedAt, dueAt } = item;
+  if (retiredAt)
+    return tr('工作区已回收', 'Workspace recycled') + ' · ' + when(retiredAt)
+      + (recycle?.bytes ? tr(' · 释放 ', ' · Freed ') + spaceLabel(recycle.bytes) : '');
+  if (pinned) return tr('已永久保留工作区', 'Workspace pinned');
+  if (!acceptedAt) return tr('尚无本轮验收记录', 'No acceptance recorded for this delivery');
+  if (recycle?.state === 'running') return tr('正在回收工作区', 'Recycling workspace');
+  if (recycle?.state === 'skipped') return tr('已跳过回收', 'Recycling skipped');
+  if (!retention.autoRecycle) return tr('自动回收已关闭', 'Automatic recycling off');
+  if (!dueAt) return tr('工作区已保留', 'Workspace kept');
+  if (recycle?.state === 'pending' && recycle.retries && dueAt <= Date.now()) {
+    const after = recycle.retryAt > Date.now() && new Date(recycle.retryAt).toLocaleTimeString(en ? 'en-US' : 'zh-CN');
+    return tr('等待自动重试', 'Automatic retry pending') + ` ${recycle.retries}/3` +
+      (paused ? tr(' · 调度暂停', ' · Scheduler paused') : after ? tr(` · 最早 ${after}`, ` · After ${after}`) : tr(' · 等待项目空闲', ' · When idle'));
+  }
+  const date = new Date(dueAt).toLocaleString(en ? 'en-US' : 'zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+  return (Date.now() < dueAt ? tr(`最早于 ${date} 回收`, `Eligible after ${date}`) : tr('已到期，等待项目空闲', 'Due when idle'))
+    + (paused ? tr(' · 调度暂停', ' · Scheduler paused') : '');
+}
+
+function historyRound(v, item, count) {
+  const { job, ticket, merged, acceptedAt, operation, pinned, retiredAt, task, recycle } = item;
+  const { retention } = v.history;
+  const canPin = task && !retiredAt && recycle?.state !== 'running';
+  const canRetry = canPin && !pinned && retention.autoRecycle && recycle?.state === 'skipped';
+  const copies = recycle?.copies?.length ? recycle.copies : recycle?.archive ? [recycle] : [];
+  const buttons = [];
+  const attr = `data-job="${job}"`;
+  if (item.canUndo && count > 1) buttons.push(previewButton(ticket, 'job', job));
+  if (canPin) buttons.push(btn('pin', pinned ? tr('取消永久保留', 'Unpin workspace') : tr('永久保留工作区', 'Pin workspace'), pinned ? 'PinOff' : 'Pin', attr, 'control', pinned ? 'unpin' : 'pin'));
+  if (canRetry) buttons.push(btn('recycle-retry', tr('重新检查回收', 'Retry recycling'), 'RefreshCw', attr));
+  return `<article class="wb-round" data-round="${job}">
+    <div class="wb-bar"><b>${tr('执行记录', 'Job')} #${job}</b>${hash(merged)}
+      ${item.undoneBy ? `<span class="ac-tag amber">${tr('已撤销', 'Undone')} · #${item.undoneBy}</span>` : ''}
+      ${acceptedAt ? `<time>${tr('已验收', 'Accepted')} · ${when(acceptedAt)}</time>` : ''}</div>
+    ${operation ? `<p class="wb-hint">${operationNote(operation)}</p>` : ''}
+    ${item.repairOf ? `<p class="wb-hint">${tr('合并修复 · 原需求', 'Merge fix · Original ticket')} ${link(item.repairOf)}</p>` : ''}
+    <p class="wb-hint">${icon(retiredAt ? 'Archive' : pinned ? 'Pin' : 'CalendarClock', 15)} ${workspaceStatus(item, retention, v.paused)}</p>
+    ${task ? pathCopy(retiredAt ? task.name : task.path) : ''}
+    ${copies.map(({ archive, archived, archiveBytes }) => `<h3>${tr('归档目录', 'Archive folder')} · ${archived ?? 0} ${tr('个文件', 'files')}${archiveBytes ? ' · ' + spaceLabel(archiveBytes) : ''}</h3>${pathCopy(archive)}`).join('')}
+    ${recycle?.reason ? `<p class="ac-alert">${esc(localize(recycle.reason))}</p>` : ''}
+    ${buttons.length ? `<div class="wb-actions">${buttons.join('')}</div>` : ''}
+  </article>`;
+}
+
+function historyPanel(v) {
+  if (!v.history) return `<p class="wb-hint">${tr('正在读取需求历史…', 'Loading ticket history…')}</p>`;
+  const { items, retention } = v.history;
+  const groups = Map.groupBy(items, i => i.ticket);
+  if (!groups.size) return empty('History', tr('暂无历史交付', 'No delivery history'), tr('已合入的独立交付会显示在这里。', 'Merged deliveries from isolated workspaces will appear here.'));
+  if (!groups.has(v.historyTicket)) v.historyTicket = items[0].ticket;
+  const rounds = groups.get(v.historyTicket);
+  const { ticket, title, pending } = rounds[0];
+  const actions = [];
+  if (rounds.some(i => i.canUndo)) {
+    actions.push(previewButton(ticket, 'latest'));
+    if (rounds.length > 1) actions.push(previewButton(ticket, 'all'));
+  }
+  for (const [job, group] of Map.groupBy(rounds.filter(i => i.canRedo), i => i.undoneBy)) {
+    actions.push(previewButton(ticket, 'redo', job, undoLabels.redo + ' · ' + jobList(group.map(i => i.job))));
+  }
+  const row = ([id, entries]) => {
+    const undone = entries.filter(i => i.undoneBy).length;
+    return `<button type="button" class="ac-job" data-do="wb-history-ticket" data-id="${id}" aria-pressed="${id === ticket}">
+      <span><span class="num">${ticketNo(id)}</span>${undone ? `<span class="ac-tag amber">${tr('已撤销', 'Undone')} ${undone}/${entries.length}</span>` : ''}</span>
+      <b>${esc(ticketText(entries[0].title))}</b><span>${icon('GitCommitHorizontal', 14)}${tr(`${entries.length} 次合入`, `Merges · ${entries.length}`)}
+        ${entries.some(i => i.pinned) ? icon('Pin', 13) : ''}${entries.some(i => i.recycle?.state === 'skipped') ? tr('已跳过回收', 'Recycling skipped') : ''}</span></button>`;
+  };
+  const policy = retention.autoRecycle
+    ? tr(`验收后保留 ${retention.retentionDays} 天`, `Keep for ${retention.retentionDays} days after acceptance`)
+    : tr('自动回收已关闭', 'Automatic recycling off');
+  return `<div class="wb-grid">
+    <aside class="ac-card wb-list"><div class="ac-section">${tr('已合入需求', 'Merged tickets')}<small>${groups.size}</small></div>
+      ${[...groups].map(row).join('')}</aside>
+    <section class="ac-card wb-detail" id="wb-history">
+      <div class="wb-bar">${link(ticket)}<span class="spacer"></span>${policy}
+        <button type="button" class="link" data-do="ac-settings">${tr('回收设置', 'Settings')}</button></div>
+      <h2>${esc(ticketText(title))}</h2>
+      ${pending ? `<p class="ac-alert">${tr('待处理的关联需求', 'Linked ticket pending')} ${link(pending)}</p>` : ''}
+      ${actions.length ? `<div class="wb-actions">${actions.join('')}</div><p class="wb-hint">${tr('先预览影响范围。确认后会创建独立交付，需手动验证并合入。', 'Preview the impact first. Confirm to create a separate delivery for manual verification and merge.')}</p>` : ''}
+      ${rounds.map(item => historyRound(v, item, rounds.length)).join('')}
+      <p class="wb-hint">${tr('回收后保留分支和会话关联。重开需求时，如平台仍支持恢复，可在新工作区继续上次会话。', 'Recycling keeps the branch and session link. Reopen a ticket to continue in a new workspace if the provider can still resume the session.')}</p>
+    </section></div>`;
 }
 
 const commitLimit = 256;
@@ -233,14 +389,15 @@ function draw(v) {
   const root = $('#workbench');
   if (!root || root.hidden || v !== view) return;
   const tabs = [['deliveries', tr('集成交付', 'Integration'), 'GitMerge'], ['changes', tr('本地变更', 'Local changes'), 'FileDiff'], ['tree', tr('工程文件', 'Project files'), 'Folders']];
+  if (v.historyEnabled) tabs.splice(1, 0, ['history', tr('需求历史', 'Ticket history'), 'History']);
   const html = `<div class="wb-nav"><nav aria-label="${tr('工程与版本', 'Project & versions')}">${tabs.map(([id, name, glyph]) =>
     btn('tab', name + (id === 'changes' && v.scan?.total ? `<em>${v.scan.total}</em>` : ''), glyph,
-      `data-tab="${id}" aria-pressed="${id === v.tab}"`, 'wb-tab')).join('')}</nav>
+      `data-tab="${id}" aria-pressed="${id === v.tab}"`, 'wb-tab', id)).join('')}</nav>
     <span class="wb-bar">${v.scan ? icon('GitBranch') + esc(v.scan.branch) + hash(v.scan.head) : ''}
       ${btn('refresh', tr('刷新', 'Refresh'), 'RefreshCw', '', 'flat')}</span></div>
     ${v.scanError ? `<p class="ac-alert">${esc(v.scanError)}</p>` : ''}
     ${v.tab === 'deliveries' && v.automatic == null && v.directory ? `<p class="ac-alert">${tr('当前服务仍使用手动合入流程。等执行和验证结束后，重启 QuestBoard 并开启调度即可启用自动合入。', 'This service still uses manual merges. After all work and verification finish, restart QuestBoard and enable scheduling to use automatic merges.')}</p>` : ''}
-    ${v.tab === 'deliveries' ? deliveries(v) : v.tab === 'changes' ? files(v) : tree(v)}`;
+    ${v.tab === 'deliveries' ? deliveries(v) : v.tab === 'history' ? historyPanel(v) : v.tab === 'changes' ? files(v) : tree(v)}`;
   if (root._rendered === html) return;
   const scroll = [...root.querySelectorAll('.wb-list,.wb-scroll')].map(n => n.scrollTop);
   const focus = document.activeElement;
@@ -279,6 +436,14 @@ async function sync(v, force = false) {
     ? api(v, 'scan', { force }).catch(e => ({ error: e.message })) : undefined]);
   if (v !== view || current !== v.seq) return;
   Object.assign(v, list);
+  if (v.tab === 'history') {
+    if (!list.historyEnabled) v.tab = 'deliveries';
+    else if (scan || !v.history) {
+      const history = await api(v, 'history');
+      if (v !== view || current !== v.seq) return;
+      v.history = history;
+    }
+  }
   if (git) {
     v.lastScan = Date.now();
     v.scanError = git.error;
@@ -294,8 +459,9 @@ async function sync(v, force = false) {
       v.invalid = true;
     }
   }
-  const selected = v.items.find(i => i.ticket === v.ticket) || v.items.find(i => i.job === v.job)
-    || v.items.find(i => !closed(i)) || v.items[0];
+  const selected = v.items.find(i => i.ticket === v.ticket && pendingDelivery(i))
+    || v.items.find(i => i.ticket === v.ticket) || v.items.find(i => i.job === v.job)
+    || v.items.find(pendingDelivery) || v.items[0];
   v.job = selected?.job;
   v.ticket = undefined;
   draw(v);
@@ -316,8 +482,76 @@ function dialog(v, action, body, title, content, submit, wide = false) {
     <div class="actions"><button class="control" type="button" data-do="close">${submit ? tr('取消', 'Cancel') : tr('关闭', 'Close')}</button>
       ${submit ? `<button class="primary">${submit}</button>` : ''}</div></form>`, wide ? 'wb-dialog' : '');
   const form = panel.querySelector('form');
+  if (!submit) form.addEventListener('submit', e => { e.preventDefault(); e.stopPropagation(); });
   form._work = { v, action, body };
   return form;
+}
+
+async function previewHistory(v, { id, mode, job }) {
+  const ticket = Number(id);
+  const body = { ticket, mode, ...(job ? { job: Number(job) } : {}) };
+  const item = v.history.items.find(i => i.ticket === ticket);
+  if (!item) throw new Error(tr('请刷新后重新选择交付', 'Refresh and select the delivery again.'));
+  const title = tr('预览影响范围', 'Preview impact') + ' · ' + undoLabels[mode];
+  const loading = dialog(v, '', {}, title, `<p role="status">${tr('正在核对主线和后续修改…', 'Checking the target branch and subsequent changes…')}</p>`);
+  let result;
+  try {
+    result = await api(v, 'history-preview', body);
+  } catch (error) {
+    if (!loading.isConnected || v !== view || !panel.open) return;
+    loading.querySelector('[role=status]').remove();
+    throw error;
+  }
+  if (!loading.isConnected || v !== view || !panel.open || s.project !== v.project) return;
+  const { token, head, files, overlap, conflicts, assets, removed, jobs, kind, related = [] } = result;
+  const resolve = result.canResolve === true && conflicts.length > 0 && !!token;
+  const blocked = !resolve && (conflicts.length || !files.length || !token);
+  const risks = [
+    [conflicts, tr('冲突', 'Conflict'), 'red'], [removed, tr('将删除', 'Delete'), 'rose'],
+    [overlap, tr('后续改动', 'Later edits'), 'amber'], [assets, tr('资产', 'Asset'), 'violet'],
+  ].map(([paths, label, color]) => [new Set(paths), label, color]);
+  const rows = [...new Set([...conflicts, ...removed, ...overlap, ...assets, ...files])].map(path =>
+    `<div class="wb-entry"><code>${esc(path)}</code>${risks.filter(([set]) => set.has(path))
+      .map(([, label, color]) => `<span class="ac-tag ${color}">${label}</span>`).join('')}</div>`);
+  let warning = tr('确认后会创建独立工作区和新交付。请手动验证后续需求、资产引用和编译结果，再合入正式分支。', 'Confirmation creates a separate workspace and delivery. Manually verify dependent tickets, asset references and the build before merging into the target branch.');
+  let submit = kind === 'redo' ? tr('创建恢复交付', 'Create redo delivery') : tr('创建撤销交付', 'Create undo delivery');
+  if (resolve) {
+    body.resolve = true;
+    warning = tr('存在文本冲突。创建协调需求后不会自动启动 Agent。请手动分派，交付后逐项复核全部差异，独立验证并手动合入。', 'Text conflicts found. Creating a resolution ticket does not start an agent. Dispatch it manually, review every change, verify separately and merge manually.');
+    submit = tr('创建冲突协调需求', 'Create conflict resolution ticket');
+  } else if (blocked) {
+    warning = conflicts.length
+      ? tr('发现冲突，无法创建交付。请先人工核对冲突文件。', 'Conflicts prevent this delivery. Review the conflicting files manually.')
+      : tr('没有可应用的改动，请重新检查主线和交付。', 'No changes can be applied. Recheck the target branch and delivery.');
+  }
+  dialog(v, 'history-apply', { ...body, token }, title, `
+    <div class="context">${ticketNo(ticket)} ${esc(ticketText(item.title))}</div>
+    <div class="wb-bar">${tr('主线', 'Target')} ${hash(head)} · ${tr('执行记录', 'Jobs')} ${jobList(jobs)}</div>
+    <p class="ac-alert">${warning}</p>
+    ${related.length ? `<p>${tr('后续需求也修改了这些文件。请检查它们依赖的功能。', 'Later deliveries also edited these files. Check the functionality they depend on.')}</p>
+      <div class="wb-impact wb-scroll">${related.map(row => `<details class="wb-related">
+        <summary>${ticketNo(row.ticket)} · ${esc(ticketText(row.title))} · ${tr('执行记录', 'Job')} #${row.job} · ${row.files.length} ${tr('个文件', 'files')}</summary>
+        ${row.files.map(path => `<div><code>${esc(path)}</code></div>`).join('')}
+      </details>`).join('')}</div>` : ''}
+    <p>${tr('影响文件', 'Affected files')} · ${files.length}　${risks.map(([set, label]) => label + ' ' + set.size).join(' · ')}</p>
+    <div class="wb-scroll wb-impact">${rows.join('')}</div>
+    ${blocked ? '' : `<label class="ac-check"><input type="checkbox" required>${tr('已核对以上执行记录和文件范围', 'I have reviewed the listed jobs and files.')} </label>`}`,
+    blocked ? '' : submit, true);
+}
+
+function retentionDialog(v, action, job) {
+  const item = v.history.items.find(i => i.job === job);
+  if (!item || item.retiredAt) throw new Error(tr('请刷新后重新选择交付', 'Refresh and select the delivery again.'));
+  const { ticket, updated, task, pinned } = item;
+  const body = { job, updated };
+  if (action === 'pin') body.pinned = !pinned;
+  const title = action === 'recycle-retry' ? tr('重新检查回收', 'Retry recycling')
+    : pinned ? tr('取消永久保留', 'Unpin workspace') : tr('永久保留工作区', 'Pin workspace');
+  const text = body.pinned
+    ? tr('自动回收会跳过此工作区。验收后的编译缓存清理仍按原设置执行。', 'Automatic recycling will skip this workspace. Post-acceptance build cache cleanup still applies.')
+    : tr('已到期且通过检查的工作区可能在项目空闲时立即回收。请先关闭使用该目录的编辑器和其他工具。', 'An eligible workspace may be recycled as soon as the project is idle. First close editors and other tools using this folder.');
+  dialog(v, action, body, title, `<div class="context">${ticketNo(ticket)} · ${tr('执行记录', 'Job')} #${job}</div>
+    <p>${text}</p><div class="wb-name">${esc(task.path)}</div>`, title + (body.pinned === false ? '' : help('wb-' + action)));
 }
 
 async function editor(v, path) {
@@ -333,7 +567,6 @@ async function editor(v, path) {
     + `<label>${tr('文本内容', 'Contents')}<textarea class="wb-code" name="text" spellcheck="false" wrap="off" ${lock ? 'readonly' : ''}></textarea></label>
       <small>${tr('保存到正式工程。请在「本地变更」中检查并提交。', 'Saves to the main project. Review and commit under Local changes.')}</small>`, lock ? '' : tr('保存文件', 'Save file'), true);
   form.elements.text.value = file.text;
-  if (lock) form.addEventListener('submit', e => { e.preventDefault(); e.stopPropagation(); });
 }
 
 async function diff(v, path, job, resolution) {
@@ -347,6 +580,7 @@ async function diff(v, path, job, resolution) {
 }
 
 const operations = {
+  'retry-build': [tr('重试主工程编译', 'Retry main build'), tr('请确认已关闭占用主工程的编辑器和旧编译进程。系统将检查当前主线是否包含下方提交，然后重新运行本机配置的编译程序。不会重复合入。', 'Close editors and previous builds using the main project. QuestBoard will check that the current target includes the commit below, then run the configured build again. The merge is not repeated.')],
   'confirm-scope': [tr('复核修复范围', 'Review fix scope'), tr('请检查修复差异及测试范围。确认后仍需独立验证和最终验收。若改动不合适，请从需求详情退回修改。', 'Check the changes and test coverage. The fix still needs independent verification and final review. Request changes in the ticket if needed.')],
   retire: [tr('回收工作区', 'Remove workspace'), tr('确认已关闭使用此目录的编辑器和进程。仅移除下列已结束、干净的任务目录，保留分支和历史提交。存在改动或忽略文件时停止。', 'Close all editors and processes using this folder first. This removes only the clean, completed workspace below. The branch and commits are kept. Any changes or ignored files will stop removal.')],
   load: [tr('载入验证区', 'Load for verification'), tr('将候选版本检出到单独的验证目录，并占用编辑器通道。请确保上一次验证的进程已退出。', 'Check out the candidate in a separate folder and reserve the editor slot. Make sure previous verification processes have exited.')],
@@ -365,8 +599,25 @@ export async function workAction(button) {
   switch (action) {
     case 'tab':
       v.tab = tab;
+      if (tab === 'history') {
+        const selected = v.items.find(i => i.job === v.job && i.merged);
+        v.historyTicket = selected?.operation?.ticket ?? selected?.ticket ?? v.historyTicket;
+        v.history = undefined;
+      }
       draw(v);
       return sync(v, true);
+    case 'history-ticket':
+      v.historyTicket = Number(button.dataset.id);
+      if (v.tab !== 'history') {
+        v.history = undefined;
+        v.tab = 'history';
+        draw(v);
+        await sync(v, true);
+      } else draw(v);
+      if (innerWidth <= 800) $('#wb-history')?.scrollIntoView({ block: 'start' });
+      return;
+    case 'preview': return previewHistory(v, button.dataset);
+    case 'pin': case 'recycle-retry': return retentionDialog(v, action, Number(job));
     case 'refresh': return sync(v, true);
     case 'copy': return copy(path);
     case 'save-copy': {
@@ -430,16 +681,34 @@ export async function workAction(button) {
   if (action === 'withdraw') body.confirm = tip;
   if (action === 'retire') body.confirm = tip || item.task.head;
   if (action === 'release') body.confirm = plan.candidate;
-  const [title, message] = action === 'publish' && v.automatic == null
-    ? [tr('验收并合入', 'Accept & merge'), tr('当前服务仍使用旧流程。确认将合入本地正式分支并完成需求。请先关闭正式工程的编辑器。', 'This service uses the previous workflow. Confirm to merge into the local target branch and close the ticket. First close the editor in the main project.')]
-    : operations[action];
+  let [title, message] = operations[action];
+  if (action === 'publish' && v.automatic == null) {
+    title = tr('验收并合入', 'Accept & merge');
+    message = tr('当前服务仍使用旧流程。确认将合入本地正式分支并完成需求。请先关闭正式工程的编辑器。', 'This service uses the previous workflow. Confirm to merge into the local target branch and close the ticket. First close the editor in the main project.');
+  }
+  if (item.operation && action === 'withdraw')
+    message = tr('关闭此次交付并释放占用。原需求和正式分支保持不变。', 'Close this delivery and release its locks. The original ticket and target branch stay unchanged.');
+  if (item.operation && action === 'confirm-scope') {
+    title = reviewLabel;
+    message = tr('请复核 Agent 协调后的全部差异，核对受影响的需求和文件。确认后仍需手动验证和合入。若改动不合适，请撤回交付。', 'Review all changes made by the agent, including affected tickets and files. Manual verification and merge are still required. Withdraw the delivery if the changes are unsuitable.');
+  }
+  if (action === 'publish' && needsSync(v, item)) {
+    title = syncLabel;
+    message = operationHint(v, item);
+  }
+  if (item.operation && action === 'fail') {
+    title = tr('验证失败', 'Fail verification');
+    message = tr('将暂停本次交付。请先确认验证进程均已退出，再登记问题。', 'This delivery will be blocked. Stop all verification processes before reporting the problem.');
+  }
+  const commit = action === 'retry-build' ? item.merged : body.confirm || plan?.candidate || tip || item.task?.head;
   dialog(v, action, body, title, `<div class="context">${ticketNo(item.ticket)} ${esc(ticketText(item.title))}</div>
     <p>${message}</p>
-    <div class="wb-name">${esc(action === 'retire' ? item.task.path : item.task?.targetBranch || '')}
-      · ${esc(body.confirm || plan?.candidate || tip)}</div>
+    <div class="wb-name">${item.task ? `${esc(action === 'retire' ? item.task.path : item.task.targetBranch)}
+      · ${esc(commit)}` : `${tr('执行记录', 'Job')} #${item.job}`}</div>
     ${action === 'publish' && item.repairOf ? `<p class="ac-alert">${tr('同时合入原需求', 'Also merges the original ticket')} ${ticketNo(item.repairOf)}</p>` : ''}
     ${['fail', 'confirm-scope'].includes(action) || (action === 'pass' && v.automatic == null) ? `<label>${action === 'pass' ? tr('验证结果与依据', 'Verification results and evidence') : action === 'fail' ? tr('回归现象与复现步骤', 'Regression and steps to reproduce') : tr('允许此修复范围的理由', 'Why this fix is in scope')}
-      <textarea name="note" required maxlength="6000" rows="4" autofocus></textarea></label>` : ''}`, en ? title : '确认' + title);
+      <textarea name="note" required maxlength="6000" rows="4" autofocus></textarea></label>` : ''}`,
+    (en ? title : '确认' + title) + help('wb-' + deliveryHint(action, item)));
 }
 
 const saveConflicts = [
@@ -487,11 +756,35 @@ export async function submitWork(form) {
   }
   if (v !== view) return;
   v.lastScan = 0;
+  if (action === 'history-apply' && result.needsDispatch) {
+    const id = result.ticket;
+    const title = tr('已创建冲突协调需求', 'Conflict resolution ticket created') + ' · ' + ticketNo(id);
+    if (!form.isConnected || !panel.open) return toast(title);
+    return show(title, `<div class="content ac-form">
+      <p>${tr('Agent 尚未启动。请先查看需求，再手动分派。交付后请复核全部差异，独立验证并手动合入。', 'No agent has started. Review the ticket and dispatch manually. Check every change, verify separately and merge manually after delivery.')}</p>
+      <div class="actions">
+        <button type="button" class="control" data-do="detail" data-id="${id}">${tr('查看需求', 'View ticket')}</button>
+        <button type="button" class="primary" data-do="ac-dispatch" data-id="${id}">${icon('Bot')}${tr('手动分派', 'Dispatch manually')}${help('ac-dispatch')}</button>
+      </div></div>`);
+  }
+  if (action === 'history-apply') {
+    v.tab = 'deliveries';
+    v.job = result.job;
+    v.ticket = result.ticket;
+    v.historyTicket = body.ticket;
+    v.history = undefined;
+  }
   if (action === 'commit') {
     v.selected.clear();
     v.invalid = false;
   }
   if (action === 'save') v.treeDirty = true;
   if (form.isConnected && panel.open) panel.close();
+  if (action === 'retry-build') {
+    const failed = result.mainBuild?.state === 'failed';
+    return toast(localize(result.mainBuild?.message) || (failed ? tr('主工程编译失败', 'Main build failed') : tr('编译状态已更新', 'Build status updated')), failed);
+  }
+  if (action === 'history-apply')
+    return toast(ticketNo(result.ticket) + tr(' 已创建，请手动验证并合入', ' created. Verify and merge manually.'));
   toast(result.commit ? tr('已提交 ', 'Committed ') + short(result.commit) : action === 'save' ? tr('已保存，请在本地变更中提交', 'Saved. Commit your edits under Local changes.') : tr('版本状态已更新', 'Version status updated'));
 }

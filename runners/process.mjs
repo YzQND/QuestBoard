@@ -1,11 +1,29 @@
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 
+export function mcpEnvironment(port) {
+  if (port == null) return {};
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw Object.assign(new Error('任务 MCP 端口无效'), { safe: true, pause: true });
+  }
+  return { MCP_NATIVE_PORT: String(port), QB_MCP_PORT: String(port) };
+}
+
+// Never let a board launched from an editor shell donate that editor's port,
+// even to a resumed phase without an editor grant. Windows folds key casing.
+export function agentEnvironment(port) {
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (/^(?:MCP_NATIVE_PORT|QB_MCP_PORT)$/i.test(name)) delete env[name];
+  }
+  return Object.assign(env, mcpEnvironment(port));
+}
+
 // One trusted executable, never a shell or a command from the ticket. Do not
 // pass board credentials, another provider's login or nested-session markers.
-export function spawnLines({ command, args, cwd, onLine, onExit, onDiagnostic, env = {}, claude = false }) {
+export function spawnLines({ command, args, cwd, onLine, onExit, onDiagnostic, env = {}, claude = false, mcpPort }) {
   if (!isAbsolute(command) || /\.(cmd|bat|ps1)$/i.test(command)) throw new Error('Invalid agent executable');
-  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  const base = Object.fromEntries(Object.entries(agentEnvironment(mcpPort)).filter(([name]) =>
     !/^(?:QUESTBOARD_|CODEX_|OPENAI_|CLAUDECODE$|CLAUDE_CODE_(?:SESSION|ENTRYPOINT)|NODE_OPTIONS$|GIT_)/i.test(name)
     && (claude || !/^(?:ANTHROPIC_|CLAUDE_)/i.test(name))));
   const child = spawn(command, args, { cwd, env: { ...base, ...env }, windowsHide: true,

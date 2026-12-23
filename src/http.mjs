@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import sharp from 'sharp';
+import { Chat } from './chat.mjs';
 import { imageFromBytes, maxImages, maxImageBytes } from './images.mjs';
 
 const MB = 1024 * 1024;
@@ -71,7 +72,9 @@ async function staticFile(res, path, profile) {
   if (!/^\/(?:[\w-]+\/)*[\w.-]+\.[a-z0-9]+$/.test(path)) fail(404, '找不到资源');
   const extension = path.split('.').pop();
   if (!Object.hasOwn(MIME, extension)) fail(404, '找不到资源');
-  const file = path === '/lucide.js' ? '../node_modules/lucide/dist/umd/lucide.min.js' : '../public' + path;
+  const file = path === '/lucide.js' ? '../node_modules/lucide/dist/umd/lucide.min.js'
+    : path === '/markdown-it.js' ? '../node_modules/markdown-it/dist/browser/markdown-it.umd.min.js'
+    : '../public' + path;
   try {
     const data = await readFile(new URL(file, import.meta.url));
     if (profile && path === '/index.html') {
@@ -106,7 +109,8 @@ export function createServer(store, center = null, profile) {
     send(res, MIME.webp, await thumbnails.get(id));
   }
 
-  return httpServer(async (req, res) => {
+  const chat = center?.providers && !profile?.demo ? new Chat(store, center.providers) : null;
+  const server = httpServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Cache-Control', 'no-store');
@@ -132,7 +136,14 @@ export function createServer(store, center = null, profile) {
           if (profile?.demo && path.startsWith('/api/center/project-')) {
             fail(403, '离线演示仅可使用预设的临时工程');
           }
-          return json(res, await center.command(path, await readBody(req)));
+          const body = await readBody(req);
+          if (path.startsWith('/api/center/chat/')) {
+            if (!chat) fail(403, '离线演示不连接对话平台');
+            const action = path.slice('/api/center/chat/'.length);
+            if (action === 'stream') return chat.stream(body, res);
+            return json(res, await chat.command(action, body));
+          }
+          return json(res, await center.command(path, body));
         }
         if (req.method === 'GET') {
           if (path === '/api/center') return json(res, center.snapshot(searchParams.get('project')));
@@ -186,4 +197,6 @@ export function createServer(store, center = null, profile) {
       json(res, { error: error.status ? error.message : '服务异常，请查看本机服务日志' });
     }
   });
+  server.chat = chat;
+  return server;
 }

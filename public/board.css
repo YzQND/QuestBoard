@@ -168,6 +168,74 @@ svg {
 .link {
   color: var(--brand);
 }
+
+/* Button help uses a larger hover target around the small visible mark. */
+button [data-help] {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 18px;
+  height: 22px;
+  margin-inline: -4px -3px;
+  cursor: help;
+}
+button [data-help]::before {
+  content: '!';
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #72798d;
+  color: white;
+  text-align: center;
+  font: 700 10px/13px Arial, sans-serif;
+}
+button [data-help]:hover::before,
+button:focus-visible [data-help]::before {
+  background: var(--ink);
+}
+.primary [data-help]::before {
+  background: #ffffffe6;
+  color: var(--brand);
+}
+.primary [data-help]:hover::before,
+.primary:focus-visible [data-help]::before {
+  background: white;
+}
+#button-tip {
+  --bubble: rgb(0 0 0 / 70%);
+  position: fixed;
+  z-index: 100;
+  width: max-content;
+  max-width: calc(100vw - 20px);
+  padding: 6px 11px;
+  border-radius: 7px;
+  background: var(--bubble);
+  backdrop-filter: blur(5px);
+  color: white;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.5;
+  text-align: center;
+  pointer-events: none;
+}
+#button-tip::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: clamp(12px, var(--arrow), 100% - 12px);
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-bottom: 0;
+  border-top-color: var(--bubble);
+}
+#button-tip.below::after {
+  top: auto;
+  bottom: 100%;
+  transform: translateX(-50%) rotate(180deg);
+}
+@media (hover: none) {
+  button [data-help] { display: none }
+}
+
 header {
   background: white;
   border-bottom: 1px solid var(--line);
@@ -1142,6 +1210,12 @@ h2 {
 }
 .detail {
   width: min(660px, 95vw);
+}
+.footer:has([data-help]) {
+  column-gap: 6px;
+}
+.footer button:has([data-help]) {
+  padding-inline: 9px;
 }
 .meta {
   gap: 14px;

@@ -11,7 +11,7 @@ if errorlevel 1 (
   echo https://nodejs.org/en/download
   goto fail
 )
-node -e "require('sharp');require('lucide')" >nul 2>&1
+node -e "require('./node_modules/sharp');require('./node_modules/lucide');require('./node_modules/markdown-it')" >nul 2>&1
 if errorlevel 1 (
   where.exe npm.cmd >nul 2>&1
   if errorlevel 1 (

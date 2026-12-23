@@ -3,16 +3,17 @@ import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { maxImages } from '../src/images.mjs';
 import { taskPrompt } from '../public/prompt.js';
-import { scopes, readOnly } from './resources.mjs';
+import { scopes, readOnly, isolatedUE } from './resources.mjs';
 import { ensure } from './queue.mjs';
 import { needsEditor } from './engines.mjs';
 
 const guide = fileURLToPath(new URL('../QuestBoardForAgent.md', import.meta.url));
+const ueClient = fileURLToPath(new URL('../scripts/ue-client.py', import.meta.url));
 const noArgs = { type: 'object', properties: {}, additionalProperties: false };
 
 // Tools close over the assigned job. The model cannot select a project, ticket,
 // arbitrary file or URL. A new set of callbacks is bound for each live turn.
-export function brief(store, job, supplement, log, access = {}) {
+export function brief(store, job, supplement, log, access = {}, activeTurn = () => true) {
   const name = store.projects().find(p => p.id === job.project).name;
   const ticket = store.get(job.ticket);
   const category = ticket.category;
@@ -52,15 +53,30 @@ export function brief(store, job, supplement, log, access = {}) {
         const history = t.events.filter(e => (!before || e.id < before) &&
           (e.text || e.verification || e.images.length));
         const events = history.slice(-8);
+        // Historical paths in a resumed thread can point at a removed checkout.
+        // Provide the saved delivery snapshot without exposing any session IDs
+        // or expanding access outside this round's workspace.
+        const handoff = !before && t.hasHistory && job.isolated && store.control(q => {
+          const old = q.db.prepare(`SELECT job FROM versions WHERE ticket=? AND state='merged'
+            AND json_extract(data,'$.space')=? ORDER BY job DESC LIMIT 1`).get(t.id, q.versions.mode(job.project));
+          const v = old && q.versions.get(old.job);
+          if (!v?.retiredAt || v.cwd !== job.cwd) return;
+          const files = v.plan?.delta ?? v.files ?? [];
+          return { job: v.job, merged: v.merged, undoneBy: v.undoneBy, summary: v.summary,
+            verified: v.evidence?.note?.slice(0, 1200), files: files.slice(0, 64), total: files.length,
+            note: '旧工作区已回收，请使用本轮 grant.workspace.path，核对最新主线和撤销记录。' };
+        });
         const payload = {
           project: { id: t.project, name, engine: job.engine, engineProfile: job.engineProfile },
           ticket: t.id, revision: t.revision,
           title: t.title, category, description: t.description, reopenReason: t.reopenReason ?? undefined,
           acceptance: t.acceptance,
           images: t.images, reopenImages: t.reopenImages, events,
+          ...(handoff ? { handoff } : {}),
           before: history.length > events.length ? events[0].id : null,
           grant: { dynamic: job.dynamic, phase: job.phase, readOnly: readOnly(job), maxReviewImages: maxImages,
-            paths: job.paths, exclusive: job.exclusive, ue: job.ue, editor: job.ue, ...access },
+            paths: job.paths, exclusive: job.exclusive, ue: job.ue, editor: job.ue, ...access,
+            ...(access.mcpPort && { uePython: ueClient }) },
           supplement: supplement || undefined,
         };
         log(`已读取需求 #${t.id} · 版本 ${t.revision} · ${t.imageCount} 张图片`);
@@ -83,6 +99,18 @@ export function brief(store, job, supplement, log, access = {}) {
       },
     },
   ];
+  // A provider may bind the tool list only once, on the read-only first turn.
+  // Recheck the live phase and port on every call, including after a resume.
+  if (isolatedUE(job) && !job.legacyBuild) tools.push({
+    name: 'questboard_build_slot',
+    description: '编译前 acquire，收到 acquired:true 后才能编译。忙时稍后重试。等编译子进程退出后 release。',
+    inputSchema: { ...noArgs, properties: { action: { type: 'string', enum: ['acquire', 'release'] } }, required: ['action'] },
+    async call({ action } = {}) {
+      ensure(activeTurn() && fetched && access.mcpPort && !readOnly(job), '本轮没有 UE 编译授权');
+      const acquired = store.control(q => q.buildSlot(job, action));
+      return { text: JSON.stringify({ acquired }) };
+    },
+  });
   const sources = access.workspace?.repair?.sources;
   if (sources?.length) tools.push({
     name: 'questboard_source',
@@ -103,14 +131,15 @@ export function brief(store, job, supplement, log, access = {}) {
   return { prompt, tools, fetched: () => fetched };
 }
 
-function parse(answer) {
-  try { return JSON.parse(answer.trim().replace(/^`{3}(?:json)?\s*|\s*`{3}$/gi, '')); }
+export function parseAnswer(answer) {
+  let result;
+  try { result = JSON.parse(answer.trim().replace(/^`{3}(?:json)?\s*|\s*`{3}$/gi, '')); }
   catch { return null; }
-}
-
-export function requested(answer) {
-  const data = parse(answer);
-  return data?.status === 'resources' ? data : null;
+  if (result?.status === 'resources') return result;
+  if (!['review', 'blocked'].includes(result?.status)) return null;
+  const fields = [result.result, result.verification];
+  if (!fields.every(v => typeof v === 'string' && v.trim() && v.length <= 20000 && !v.includes('\0'))) return null;
+  return result;
 }
 
 export function validateRequest(job, data) {
@@ -127,12 +156,4 @@ export function validateRequest(job, data) {
   ensure(job.exclusive !== exclusive || job.ue !== ue || paths.length !== job.paths.length ||
     paths.some(p => !job.paths.includes(p)), '重复请求相同资源，已停止自动执行', 400);
   return { paths, exclusive, ue, reason: reason.trim() };
-}
-
-export function deliveryOf(answer) {
-  const result = parse(answer);
-  if (!['review', 'blocked'].includes(result?.status)) return null;
-  const fields = [result.result, result.verification];
-  if (!fields.every(v => typeof v === 'string' && v.trim() && v.length <= 20000 && !v.includes('\0'))) return null;
-  return result;
 }

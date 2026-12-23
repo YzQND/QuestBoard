@@ -40,3 +40,29 @@ test('main builds require trusted configuration and the exact clean main checkou
   assert.match(buildMain({ ...v, builder }).message, /工作目录/);
   assert.equal(r.read('Source/A.cpp'), 'in progress');
 });
+
+test('retrying a failed main build requires the recorded branch and verifies which merges it covers', t => {
+  const r = repo(t);
+  r.write('Game.uproject', '{}');
+  r.git('add', 'Game.uproject');
+  r.git('commit', '-qm', 'UE fixture');
+  const commit = r.git('rev-parse', 'HEAD');
+  r.git('switch', '-qc', 'other');
+  r.git('commit', '--allow-empty', '-qm', 'unrelated');
+  const other = r.git('rev-parse', 'HEAD');
+  const retry = {
+    cwd: r.cwd, ticket: 1, branch: 'main', commit, retry: true, pending: [commit, other],
+    builder: { program: process.execPath, args: ['-e', 'process.exit(0)'] },
+  };
+  assert.equal(buildMain(retry).state, 'failed');
+  r.git('switch', '-q', 'main');
+  r.git('commit', '--allow-empty', '-qm', 'fix');
+  assert.match(buildMain({ ...retry, commit: other }).message, /不包含/);
+  const result = buildMain(retry);
+  assert.equal(result.state, 'succeeded');
+  assert.equal(result.commit, r.git('rev-parse', 'HEAD'));
+  assert.deepEqual(result.covered, [commit]);
+  r.write('Source/A.cpp', 'local');
+  assert.equal(buildMain(retry).state, 'failed');
+  assert.equal(r.read('Source/A.cpp'), 'local');
+});

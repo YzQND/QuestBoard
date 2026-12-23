@@ -27,7 +27,7 @@ export function mainRepo(cwd) {
   return git;
 }
 
-function audit(git) {
+export function audit(git) {
   const state = status(git, { light: true });
   check(!state.ignored.length, '请先关闭稀疏检出与跳过检查的索引标记');
   const entries = records(git(['ls-tree', '-r', '-z', state.head]));
@@ -61,9 +61,24 @@ function createTree(git, path, head, branch) {
     undefined, undefined, false, 15 * 60 * 1000);
 }
 
+function requireAncestor(git, base, head) {
+  if (oid(base) === oid(head)) return;
+  git(['merge-base', '--is-ancestor', base, head], undefined, undefined, true);
+  check(!git.lastStatus, '主线或任务历史已改写，请核对原始基准');
+}
+
+// A repair belongs to the parent's target branch, even if another branch
+// points at exactly the same commit when the operator dispatches the fix.
+function checkBase(git, branch, head, task, repair) {
+  if (repair?.job || repair?.targetBranch) check(repair.targetBranch === branch, '正式工程已切换分支，请切回原分支');
+  if (task) check(task.targetBranch === branch, '正式工程已切换分支，无法继续这份交付');
+  if (task || repair) requireAncestor(git, repair?.target ?? task.base, head);
+}
+
 export function openTask({ cwd, space, job, previous, repair, standards }) {
   const git = mainRepo(cwd);
   const { head, branch, dirty } = previous ? status(git, { light: true }) : audit(git);
+  checkBase(git, branch, head, previous, repair);
   let task = previous;
   if (!task) {
     const start = repair ? oid(repair.seed) : head;
@@ -76,7 +91,6 @@ export function openTask({ cwd, space, job, previous, repair, standards }) {
     createTree(git, path, start, name);
     task = { path, name, head: start, base: repair ? repair.target : start, targetBranch: branch };
   }
-  check(task.targetBranch === branch, '正式工程已切换分支，无法继续这份交付');
   const linked = taskRepo(cwd, task);
   check(!status(linked, { light: true }).dirty.length, '待恢复的任务目录存在外部修改，请先处理');
   for (const { path, name } of standards) {
@@ -203,20 +217,42 @@ function plainChanges(git, from, to) {
   return changes;
 }
 
-export function plan({ cwd, space, id, ticket, task, tip, repair, files }) {
+// Only inspect lines newly added by this candidate. A plain "======="
+// heading in documentation is not evidence of a conflict.
+export function checkMarkers(git, target, candidate, strict, paths = []) {
+  const markers = strict ? '(<{7,}|>{7,}|[|]{7,}|={7,})' : '(<{7,}|>{7,}|[|]{7,})';
+  const patch = git(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--unified=0',
+    '-G^' + markers + '([[:space:]]|$)', target, ...(candidate ? [candidate] : []), '--', ...paths]);
+  check(!new RegExp('^\\+' + markers + '(?:\\s|$)', 'm').test(patch), '交付仍含冲突标记，请退回修改');
+}
+
+function checkScope(delta, allowed) {
+  const extra = delta.filter(file => !allowed.has(file));
+  check(!extra.length, '候选超出已登记的交付范围，请核对：' + extra.slice(0, 4).join('、'));
+}
+
+const scopeOf = (files, repair) => new Set([...files, ...(repair?.files ?? []), ...(repair?.conflicts ?? [])]);
+
+export function plan({ cwd, space, id, ticket, task, tip, repair, files, operation }) {
   const git = mainRepo(cwd);
   const target = headOf(git);
-  check(refOf(git) === task.targetBranch, '正式工程分支已切换，请切回原分支再重试');
+  if (operation) check(target === task.base && (!operation.resolve ||
+    (operation.resolve.head === target && operation.resolve.branch === task.targetBranch)),
+    '主线已变化，请撤回本次交付并重新预览撤销或恢复');
+  checkBase(git, refOf(git), target, task, repair);
   check(git(['rev-parse', '--verify', 'refs/heads/' + task.name]).trim() === oid(tip), '已交付的任务分支发生变化');
+  requireAncestor(git, task.head, tip);
   const base = oid(git(['merge-base', target, tip]).trim());
   const history = git(['log', '--first-parent', '-n', '24', '--format=%H %s', base + '..' + target])
     .trim().slice(0, 6000);
   const touched = new Set(changed(git, base, target).map(key));
-  const assets = files.filter(path => asset(path) && touched.has(key(path)));
+  const allowed = scopeOf(files, repair);
+  const assets = [...allowed].filter(path => asset(path) && touched.has(key(path)));
   check(!assets.length, '两边都修改了二进制资产，需制作人选择版本，禁止自动覆盖：' + assets.slice(0, 4).join('、'));
   let candidate = tip, conflicts = [];
   if (target !== base) {
-    const out = git(['merge-tree', '--write-tree', '-z', '--messages', target, tip], undefined, undefined, true);
+    // Avoid silently following a rename to a path the writer did not own.
+    const out = git(['merge-tree', '--write-tree', '-z', '--messages', '-Xno-renames', target, tip], undefined, undefined, true);
     const conflict = git.lastStatus === 1;
     const result = conflictDetails(out);
     conflicts = result.conflicts;
@@ -231,10 +267,18 @@ export function plan({ cwd, space, id, ticket, task, tip, repair, files }) {
       'QuestBoard #' + ticket + (conflict ? ' 冲突现场（禁止直接合入）' : ' 集成验证'));
   }
   const delta = plainChanges(git, target, candidate).map(change => change.file);
+  checkScope(delta, allowed);
+  if (!conflicts.length) checkMarkers(git, target, candidate, repair || operation?.resolve);
   let resolution;
+  if (operation?.resolve) {
+    const allowed = new Set(operation.resolve.files);
+    check(delta.length && delta.every(path => allowed.has(path)), '协调结果超出已确认的文件范围，请撤回并重新预览');
+    const stats = records(git(['diff', '--numstat', '--no-renames', '-z', target, candidate, '--']));
+    check(!stats.some(row => row.startsWith('-\t-\t')), '协调结果包含二进制文件，请撤回并人工核对');
+    const removed = records(git(['diff', '--diff-filter=D', '--name-only', '-z', '--no-renames', target, candidate, '--']));
+    resolution = { touched: delta, tests: [], extra: [], removed, reasons: ['须核对 Agent 协调后的每一处差异'] };
+  }
   if (repair) {
-    const patch = git(['diff', '--no-ext-diff', '--no-textconv', '--unified=0', target, candidate, '--']);
-    check(!/^\+(?:<{7}|={7}|>{7}|\|{7})(?: |$)/m.test(patch), '修复结果仍含冲突标记，请退回修改');
     const touched = plainChanges(git, repair.seed, tip).map(change => change.file);
     const sides = new Set([...repair.files, ...repair.conflicts, ...changed(git, repair.base, repair.target)].map(key));
     const tests = touched.filter(p => /(^|\/)(?:tests?|specs?|automation|\.github|\.gitlab|buildgraph)(?:\/|\.)|(?:tests?|spec)\.[^/]+$/i.test(p));
@@ -301,7 +345,7 @@ export function confirmVerification({ cwd, space, task, plan }) {
   assertTarget(mainRepo(cwd), task, plan.target);
 }
 
-export function publish({ cwd, task, plan, evidence, engineProfile }) {
+export function publish({ cwd, task, plan, files, repair, operation, evidence, engineProfile }) {
   const git = mainRepo(cwd);
   const { target, tip, candidate, conflicts } = plan;
   check(!conflicts.length && evidence?.candidate === oid(candidate) && evidence?.target === oid(target),
@@ -309,13 +353,16 @@ export function publish({ cwd, task, plan, evidence, engineProfile }) {
   check(git(['rev-parse', '--verify', 'refs/heads/' + task.name]).trim() === oid(tip), '任务分支已变化，请重新核对');
   const state = status(git, { light: true });
   check(!state.ignored.length && !state.dirty.length, '正式工程有本地改动或隐藏的索引项，已暂停合入，不会修改或暂存这些文件');
-  check(state.branch === task.targetBranch, '正式工程分支已切换');
+  checkBase(git, state.branch, target, task, repair);
   // If the process stopped after fast-forward but before SQLite persisted the
   // receipt, retrying the same approved candidate only reconciles that receipt.
   if (state.head === candidate) return candidate;
   checkTarget(git, state.head, target);
+  const changes = plainChanges(git, target, candidate);
+  checkScope(changes.map(change => change.file), scopeOf(files, repair));
+  checkMarkers(git, target, candidate, repair || operation?.resolve);
   const existing = [];
-  for (const { file, added } of plainChanges(git, target, candidate)) {
+  for (const { file, added } of changes) {
     manifest(cwd, [file]);
     if (added) check(!existsSync(join(cwd, file)), '正式工程已有同名文件，请先核对：' + file);
     else existing.push(file);

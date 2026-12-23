@@ -73,6 +73,26 @@ test('the managed stdio endpoint exposes just the current turn, even with concur
   assert.equal((await second.call()).result.content[0].text, 'other');
 });
 
+test('the managed MCP relay forwards the build slot action only for the current turn', async t => {
+  let active = true;
+  const actions = [];
+  const slot = { name: 'questboard_build_slot', description: 'Project build slot', inputSchema: {
+    type: 'object', properties: { action: { type: 'string', enum: ['acquire', 'release'] } },
+    required: ['action'], additionalProperties: false,
+  } };
+  const bridge = await toolBridge([{ ...slot, call({ action }) { actions.push(action); return { text: 'ok' }; } }],
+    () => active);
+  const client = relay(t, bridge);
+  await client.initialize();
+  assert.deepEqual((await client.rpc('tools/list')).result.tools, [slot]);
+  const request = args => client.rpc('tools/call', { name: slot.name, arguments: args });
+  assert.equal((await request({})).result.isError, true);
+  for (const action of ['acquire', 'release']) assert.equal((await request({ action })).result.content[0].text, 'ok');
+  active = false;
+  assert.equal((await request({ action: 'acquire' })).result.isError, true);
+  assert.deepEqual(actions, ['acquire', 'release']);
+});
+
 test('the bridge supports escaped 512 KiB files and 8 MiB attachments and rejects oversized replies', { timeout: 15000 }, async t => {
   const data = Buffer.alloc(8 * 1024 * 1024).toString('base64');
   const text = '\t'.repeat(512 * 1024);

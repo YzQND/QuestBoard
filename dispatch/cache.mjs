@@ -11,7 +11,7 @@ const changed = '缓存路径、类型或内容已改变';
 const inspect = path => lstatSync(path, { bigint: true, throwIfNoEntry: false });
 const real = path => !relative(path, realpathSync.native(path));
 
-function checkout({ cwd, space, task, state, tip, merged }) {
+export function checkout({ cwd, space, task, state, tip, merged }) {
   const main = mainRepo(cwd);
   const id = task.name.split('/').at(-1);
   const root = area(cwd, space);
@@ -41,22 +41,37 @@ function checkout({ cwd, space, task, state, tip, merged }) {
 
 // Restrict cleanup to a tracked UE project and source plugins. A packaged
 // plugin may need its Intermediate directory even when it is Git-ignored.
-function rootsOf(tracked) {
-  if (!tracked.some(p => /^[^/]+\.uproject$/i.test(p))) return [];
-  const roots = ['Intermediate', 'Saved/QA/DDC', 'DerivedDataCache'];
+export function rootsOf(tracked) {
+  const projects = tracked.filter(p => /^[^/]+\.uproject$/i.test(p));
+  if (!projects.length) return [];
+  const rules = new Set(projects.map(p => key('Build/BuildRules/' + p.replace(/\.uproject$/i, 'ModuleRules.pdb'))));
+  const roots = new Map([['Intermediate', rules], ['Saved/QA/DDC'], ['DerivedDataCache']]);
+  // Only an editor module declared by this project's (or plugin's) tracked
+  // build rules can opt its matching DLL's symbols into cleanup.
+  const addSymbols = prefix => {
+    const symbols = new Set();
+    for (const path of tracked) {
+      if (!path.startsWith(prefix + 'Source/') || /\/ThirdParty\//i.test(path)) continue;
+      const module = /\/([\p{L}\p{N}_]+)\.Build\.cs$/iu.exec(path)?.[1];
+      if (module) symbols.add(key('UnrealEditor-' + module + '.pdb'));
+    }
+    if (symbols.size) roots.set(prefix + 'Binaries/Win64', symbols);
+  };
+  addSymbols('');
   for (const path of tracked) {
     const plugin = /^(Plugins\/[^/]+)\/[^/]+\.uplugin$/i.exec(path)?.[1];
     if (plugin && tracked.some(p => p.startsWith(plugin + '/Source/') && /\.cpp$/i.test(p))) {
-      roots.push(plugin + '/Intermediate');
+      roots.set(plugin + '/Intermediate');
+      addSymbols(plugin + '/');
     }
   }
   const names = tracked.map(key);
-  return [...new Set(roots)].filter(root => !names.some(p => p === key(root) || p.startsWith(key(root) + '/')));
+  return [...roots].filter(([root]) => !names.some(p => p === key(root) || p.startsWith(key(root) + '/')));
 }
 
 // Deliberately leave unfamiliar outputs in place. In particular an .obj
 // may be a 3D model, so require a C/C++ source suffix for compiler objects.
-function generated(root, path) {
+export function generated(root, path) {
   if (!root.endsWith('Intermediate')) {
     return /\.udd$/i.test(path) || /^TestData\/\d+\/TestData_\d+kb\.dat$/i.test(path);
   }
@@ -67,10 +82,11 @@ function generated(root, path) {
     /^(?:ActionHistory|DependencyCache|FileHashCache|SourceFileCache|XmlConfigCache|Makefile)\.bin$/i.test(basename(path));
 }
 
-function scan(root, folder, files, dirs) {
+function scan(root, folder, files, dirs, symbols) {
   check(scopes(root, [folder])[0] === folder, changed);
   const base = join(root, folder);
   if (!inspect(base)) return;
+  const binaries = folder.endsWith('Binaries/Win64');
   for (let parent = dirname(base); parent !== root; parent = dirname(parent)) {
     check(!inspect(join(parent, '.git')), '缓存位于另一份仓库内');
   }
@@ -85,16 +101,23 @@ function scan(root, folder, files, dirs) {
       check(entry && !entry.isSymbolicLink() && entry.dev === device, '缓存含链接或异常路径');
       check(name.toLowerCase() !== '.git', '缓存目录内存在另一份仓库');
       if (name.startsWith('.')) continue;
-      if (entry.isDirectory()) visit(child, prefix + name + '/');
-      else {
+      if (entry.isDirectory()) {
+        if (!binaries) visit(child, prefix + name + '/');
+      } else {
         check(entry.isFile() && entry.nlink === 1n, '缓存含硬链接或特殊文件');
         const file = prefix + name;
-        if (!generated(folder, file)) continue;
+        let binary;
+        if (symbols?.has(key(file))) {
+          const dll = child.slice(0, -4) + '.dll';
+          const stat = inspect(dll);
+          if (!stat?.isFile()) continue;
+          binary = { path: dll, stat };
+        } else if (binaries || !generated(folder, file)) continue;
         check(files.length < 50000, '缓存文件过多，请人工核对');
-        files.push({ path: child, name: folder + '/' + file, stat: entry });
+        files.push({ path: child, name: folder + '/' + file, stat: entry, binary });
       }
     }
-    if (files.length > before) dirs.push({ path, stat });
+    if (!binaries && files.length > before) dirs.push({ path, stat });
   };
   const device = inspect(root).dev;
   visit(base, '');
@@ -114,7 +137,9 @@ export async function cleanTaskCache(version, confirm) {
     const { git, ensureClean } = checkout(version);
     const root = version.task.path;
     const files = [], dirs = [];
-    for (const folder of rootsOf(records(git(['ls-files', '-z'])))) scan(root, folder, files, dirs);
+    for (const [folder, symbols] of rootsOf(records(git(['ls-files', '-z'])))) {
+      scan(root, folder, files, dirs, symbols);
+    }
     if (!files.length) return result;
     const names = files.map(f => f.name);
     const ignored = git(['check-ignore', '-z', '--stdin'], names.join('\0') + '\0', undefined, true);
@@ -125,9 +150,11 @@ export async function cleanTaskCache(version, confirm) {
     // Never recursively delete a directory. A file added during the scan
     // stays in place, as does every file not explicitly matched above.
     for (const file of files) {
+      if (file.binary) verify(file.binary);
       verify(file);
       unlinkSync(file.path);
       result.files++;
+      if (file.binary) result.pdbFiles = (result.pdbFiles ?? 0) + 1;
       result.bytes += Number(file.stat.size);
     }
     for (const dir of dirs) {

@@ -80,8 +80,10 @@ try {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   const dispatches = [];
+  const limits = [];
   page.on('request', req => {
     if (req.url().endsWith('/api/center/dispatch')) dispatches.push(req.postDataJSON());
+    if (req.url().endsWith('/api/center/limits')) limits.push(req.postDataJSON());
   });
   const click = action => page.locator(`[data-do="${action}"]:visible`).first().click();
   const send = () => page.locator('#panel button.primary').click();
@@ -98,6 +100,16 @@ try {
   const choice = field => field.locator('option:checked').textContent();
   const checkWidth = async () => assert.ok(await page.locator('#panel').evaluate(el => el.scrollWidth <= el.clientWidth));
   const base = 'http://127.0.0.1:' + server.address().port;
+  const snapshot = url => url.pathname === '/api/center' && url.searchParams.get('project') === String(project);
+  const checkStale = async (path, body) => {
+    const endpoint = base + '/api/center/' + path;
+    await page.route(endpoint, route => route.fulfill({ status: 409, json: { error: '模拟任务已更新' } }), { times: 1 });
+    const posted = page.waitForRequest(endpoint);
+    await send();
+    assert.deepEqual((await posted).postDataJSON(), body);
+    await page.locator('#panel .error').filter({ hasText: '模拟任务已更新' }).waitFor();
+    await page.click('#panel .modalhead [data-do=close]');
+  };
   const main = name => page.locator(`#standard-main[value="${name}"]`);
   const more = page.locator('.standards details > summary');
   const other = name => page.locator(`.standards details input[value="${name}"]`);
@@ -118,6 +130,29 @@ try {
   const first = page.waitForRequest(catalog);
   await page.click('#panel [data-do=ac-dispatch]');
   assert.equal((await first).postDataJSON().cwd, '');
+  const slots = page.locator('form[data-kind=ac-limits]');
+  const agents = slots.locator('[name=limit]');
+  const ue = slots.locator('[name=ueLimit]');
+  const save = async (limit, ueLimit, previous) => {
+    await agents.fill(String(limit));
+    await ue.fill(String(ueLimit));
+    await slots.locator('button').click();
+    await slots.getByText('已保存并发上限').waitFor();
+    assert.deepEqual(limits.at(-1), { project, limit, ueLimit, previous });
+    assert.equal(status().limit, limit);
+    assert.equal(status().ueCapacity, ueLimit);
+  };
+  // The provider lookup is pending and the required project folder is blank.
+  assert.equal(await agents.inputValue(), '3');
+  assert.equal(await ue.inputValue(), '2');
+  await slots.getByText(/人工验收不占用/).waitFor();
+  await agents.fill('33');
+  await ue.fill('0');
+  assert.equal(await slots.locator('input:invalid').count(), 2);
+  await slots.locator('button').click();
+  assert.equal(limits.length, 0);
+  await save(4, 3, { limit: 3, ueLimit: 2 });
+  assert.equal(await page.inputValue('#panel [name=cwd]'), '');
   await page.fill('#panel [name=cwd]', cwd);
   await page.selectOption('#panel [name=mode]', 'hybrid');
   await page.waitForSelector('#panel [name=model]:enabled');
@@ -151,6 +186,8 @@ try {
   assert.ok(await session.isHidden());
   assert.equal(status().settings.network, false);
   assert.equal(status().settings.engineProfile, 'godot');
+  assert.equal(status().ueLimit, 1);
+  assert.equal(status().ueCapacity, 3);
   await page.locator('#ac-automatic').filter({ hasText: '编辑器通道' }).waitFor();
   assert.equal(await platform.inputValue(), 'demo');
   await platform.selectOption('basic');
@@ -258,9 +295,15 @@ try {
     reason: '优化落地时的镜头跟随曲线。',
   });
   await page.locator('#ac-info').getByText('等待资源', { exact: true }).waitFor();
+  // Shared checkouts continue to release the agent slot between phases.
+  assert.deepEqual(status().agentSlots, []);
+  await page.locator('.ac-slots').getByText('其他执行任务或手动接单 · 1').waitFor();
   assert.equal(status().active, 1);
   assert.equal(await page.isVisible('#ac-controls [data-do=ac-steer]'), false);
-  assert.ok(await page.isVisible('#ac-controls [data-do=ac-stop]'));
+  const waiting = status().jobs.find(job => job.id === 2);
+  await click('ac-withdraw');
+  await page.locator('#panel').getByText(/原会话和已有资产锁会保留/).waitFor();
+  await checkStale('jobs/2/stop', { project, updatedAt: waiting.updatedAt });
   await click('ac-dispatch');
   await page.waitForSelector('#panel [name=model]:enabled');
   assert.equal(await choice(effort), '项目默认 · 深入');
@@ -290,6 +333,24 @@ try {
   assert.equal(instructions.length, 1);
   assert.equal(status().active, 2);
   assert.equal(status().ueActive, 1);
+  // Project settings are locked, but the board-wide limit can be lowered
+  // below current usage without interrupting either running job.
+  await click('ac-settings');
+  assert.ok(await page.isDisabled('#panel [name=cwd]'));
+  assert.equal(await ue.inputValue(), '3');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await checkWidth();
+  await save(1, 1, { limit: 4, ueLimit: 3 });
+  await page.locator('.ac-meter b.ac-over').filter({ hasText: '2 / 1' }).waitFor();
+  assert.equal(status().active, 2);
+  assert.equal(status().ueActive, 1);
+  await save(32, 16, { limit: 1, ueLimit: 1 });
+  await page.locator('.ac-meter .ac-dense').waitFor();
+  assert.equal(status().ueLimit, 1);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await save(3, 2, { limit: 32, ueLimit: 16 });
+  await page.click('#panel .modalhead [data-do=close]');
+  await page.setViewportSize({ width: 1366, height: 920 });
   await page.locator('#toast').waitFor({ state: 'hidden' });
   await shot('center');
   await page.setViewportSize({ width: 390, height: 844 });
@@ -304,7 +365,68 @@ try {
   assert.equal(store.get(tickets[0].id).status, 'review');
   assert.equal(status().ueActive, 0);
   assert.deepEqual(status().jobs.find(j => j.id === 2).paths, ['Source/Camera/Follow.cpp']);
+  const checkSyncResume = async () => {
+    // A shared job exposes only Resume. Simulate a held isolated checkout
+    // entirely in the browser, including a newer snapshot during confirmation.
+    const sync = page.locator('#ac-controls [data-do=ac-sync-resume]');
+    await page.locator('#ac-controls [data-do=ac-resume]').waitFor();
+    assert.equal(await sync.count(), 0);
+    const info = status();
+    const held = info.jobs.find(job => job.id === 2);
+    const { updatedAt } = held;
+    assert.equal(held.status, 'held');
+    Object.assign(held, { isolated: true, canSync: true });
+    info.settings.isolated = true;
+    await page.route(snapshot, route => route.fulfill({ json: info }));
+    await select(2);
+    await sync.click();
+    const dialog = page.locator('#panel [data-kind=ac-sync-resume]');
+    await dialog.getByText(/自动备份.*三方合并/).waitFor();
+    await dialog.getByText(/原会话.*模型额度/).waitFor();
+    assert.equal(await dialog.locator('textarea:required').count(), 0);
+    const text = '复核合并后的镜头参数，再执行验证。';
+    await dialog.locator('textarea').fill(text);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await checkWidth();
+    await shot('center-sync-resume');
+    held.updatedAt++;
+    held.title = '更新后的模拟需求';
+    await page.locator('#ac-info').filter({ hasText: held.title }).waitFor();
+    await checkStale('jobs/2/sync-resume', { project, updatedAt, text });
+    assert.equal(await page.locator('[data-do=ac-resolve-sync]').count(), 0);
+    const asset = 'Content/Characters/' + 'Hero'.repeat(22) + '.uasset';
+    const path = 'Source/Camera/' + 'Follow'.repeat(18) + '.cpp';
+    Object.assign(info, { physical: 1, buildTicket: 3, laneTicket: null, assetLocks: [{ ticket: 1, path: asset }] });
+    Object.assign(held, { assetLocks: [asset], waitCycle: [2, 3, 2], repairOf: 1 });
+    Object.assign(info.jobs.find(job => job.id === 3), { waitingFor: [2], dependsOn: [2] });
+    await select(3);
+    await page.locator('.ac-usage').filter({ hasText: '实际执行 1' }).filter({ hasText: 'Agent 编译 #003' }).waitFor();
+    await page.click('.ac-usage .ac-locks summary');
+    await page.locator('.ac-usage .ac-locks').filter({ hasText: '#001 ' + asset }).waitFor();
+    await page.locator('#ac-info .ac-dependencies').filter({ hasText: '正在等待 #002' }).waitFor();
+    await page.locator('.ac-dependencies [data-do=ac-select]').first().click();
+    await page.locator('.ac-dependencies').filter({ hasText: '#002 → #003 → #002' }).filter({ hasText: '缩小' }).waitFor();
+    await page.click('.ac-dependencies .ac-locks summary');
+    await page.locator('.ac-dependencies').filter({ hasText: '仅可借用原需求已有的资产锁' }).waitFor();
+    await page.locator('.ac-dependencies .ac-locks').getByText('#001 ' + asset).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await shot('center-wait-cycle-mobile');
+    Object.assign(held, { waitCycle: [], canResolve: true, syncConflicts: [path] });
+    await select(2);
+    await click('ac-resolve-sync');
+    await page.locator('#panel .ac-conflicts').getByText(path).waitFor();
+    await page.locator('#panel').getByText(/原会话.*只允许写入/).waitFor();
+    await page.fill('#panel textarea', text);
+    await checkWidth();
+    await shot('center-resolve-sync-mobile');
+    await checkStale('jobs/2/resolve-sync', { project, updatedAt: held.updatedAt, text });
+    await page.unroute(snapshot);
+    await page.setViewportSize({ width: 1366, height: 920 });
+    await select(2);
+    await sync.waitFor({ state: 'detached' });
+  };
   for (const action of ['ac-stop', 'ac-resume', 'ac-stop', 'ac-handoff']) {
+    if (action === 'ac-resume') await checkSyncResume();
     await click(action);
     await send();
   }
@@ -438,6 +560,52 @@ try {
     assert.equal(job.effort, phased ? 'high' : '');
     assert.equal(dispatches.at(-1).provider, provider);
     assert.equal(status().settings.provider, 'demo');
+  }
+  // Simulate the isolated project picker without creating a checkout or dispatching a real job.
+  const fresh = store.create({ project, title: '协调多个前置需求', description: '隔离测试' });
+  const fix = store.create({ project, title: '合并需求', description: '隔离测试' });
+  const info = status();
+  info.settings.isolated = true;
+  info.available = info.available.filter(t => [fresh.id, fix.id].includes(t.id));
+  info.available.find(t => t.id === fresh.id).mayDepend = true;
+  info.available.find(t => t.id === fix.id).mayDepend = false;
+  info.prerequisites = [fresh, ...tickets];
+  await page.route(snapshot, route => route.fulfill({ json: info }));
+  await page.route(base + '/api/center/dispatch', route => route.fulfill({ status: 409, json: { error: '模拟前置拦截' } }));
+  await page.goto(base + '/?project=' + project + '&view=center');
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const kind of ['auto', 'once']) {
+    if (kind === 'once') {
+      await click('language');
+      await page.locator('html[lang=en]').waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await click('ac-dispatch');
+    const field = page.locator('#panel [name=ticket]');
+    const choices = page.locator('#ac-prerequisites');
+    await field.selectOption(String(fresh.id));
+    await choices.locator('summary').click();
+    assert.equal(await choices.locator('input').count(), 3);
+    await choices.locator('input').first().check();
+    await field.selectOption(String(fix.id));
+    assert.ok(await choices.isHidden());
+    await field.selectOption(String(fresh.id));
+    await choices.locator('summary').click();
+    assert.equal(await choices.locator('input:checked').count(), 0);
+    await choices.locator('input').first().check();
+    await choices.locator('input').last().check();
+    await choices.locator('summary').filter({ hasText: '#001 · #003' }).waitFor();
+    if (kind === 'once') await choices.getByText(/Select up to 32 tickets/).waitFor();
+    await checkWidth();
+    await shot('center-prerequisites-' + kind);
+    await page.selectOption('#panel [name=kind]', kind);
+    if (kind === 'once') await page.check('#ac-manual');
+    await send();
+    await page.locator('#panel .error').filter({ hasText: '模拟前置拦截' }).waitFor();
+    assert.deepEqual(dispatches.at(-1).dependsOn, [tickets[0].id, tickets[2].id]);
+    assert.equal(!!dispatches.at(-1).dynamic, kind === 'auto');
+    assert.equal(dispatches.at(-1).kind, kind);
+    await page.click('#panel .modalhead [data-do=close]');
   }
   assert.deepEqual(errors, []);
   console.log('Agent center browser checks passed.');

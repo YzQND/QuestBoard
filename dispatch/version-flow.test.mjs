@@ -33,11 +33,11 @@ async function setup(t, { automatic = false } = {}) {
         return { id, async run(prompt) {
           assert.match(prompt, /QuestBoardForAgent\.md/);
           assert.doesNotMatch(prompt, /grant\.workspace|独立 Git 工作区|questboard_source|等待期间资产已更新/);
-          const { ticket, grant } = JSON.parse((await tools.find(tool => tool.name === 'questboard_read').call({})).text);
+          const { ticket, grant, handoff } = JSON.parse((await tools.find(tool => tool.name === 'questboard_read').call({})).text);
           assert.equal(grant.workspace.path, cwd);
           assert.equal(readOnly, grant.readOnly);
           const source = tools.find(tool => tool.name === 'questboard_source');
-          turns.set(ticket, { cwd, id, grant, source, send(answer) {
+          turns.set(ticket, { cwd, id, grant, source, handoff, send(answer) {
             turns.delete(ticket);
             result.resolve({ status: 'completed', answer: JSON.stringify(answer) });
           } });
@@ -96,6 +96,384 @@ async function setup(t, { automatic = false } = {}) {
   return { ...r, get store() { return store; }, project, get center() { return center; },
     dispatch, create, wait, list, item, op, approve, call, save, turns, validators, restart };
 }
+
+// The follower needs neither the editor nor the first writer's files. Its
+// checkout must not exist until it can start against the published revision.
+async function queueFollower(q) {
+  const ticket = q.create('等待最新主线');
+  await q.dispatch(ticket, { dynamic: false, paths: ['notes.md'], ue: false });
+  const { directory } = await q.list();
+  function waiting() {
+    q.center.pump();
+    const state = q.center.snapshot(q.project);
+    const job = state.jobs.find(j => j.ticket === ticket);
+    assert.equal(state.active, 1);
+    assert.equal(state.agentSlots.length, 1);
+    assert.equal(job.status, 'queued', job.reason);
+    assert.equal(q.store.get(ticket).status, 'open');
+    assert.equal(q.turns.has(ticket), false);
+    assert.equal(existsSync(join(directory, 'job-' + job.id)), false);
+  }
+  async function started(commit, file, expected) {
+    const turn = await q.wait(ticket);
+    assert.equal(turn.grant.workspace.base, commit);
+    assert.equal(q.read(file, turn.cwd), expected);
+    turn.send(review());
+    await q.wait(ticket, 'empty');
+    const state = q.center.snapshot(q.project);
+    assert.equal(state.active, 0);
+    assert.deepEqual(state.agentSlots, []);
+  }
+  waiting();
+  return { waiting, started };
+}
+
+test('agent slot follows one delivery through phases, restart, return and publish retry until merge, before acceptance', async t => {
+  const q = await setup(t);
+  await q.call('limits', { limit: 1, ueLimit: 1 });
+  const ticket = q.create('返工保留名额'), file = 'Source/B.cpp';
+  await q.dispatch(ticket);
+  const start = await q.wait(ticket);
+  const follower = await queueFollower(q);
+  start.send(claim([file]));
+  const edit = await q.wait(ticket);
+  assert.equal(edit.id, start.id);
+  assert.equal(edit.cwd, start.cwd);
+  q.write(file, 'first draft', edit.cwd);
+  edit.send(review(file));
+  const initial = await q.wait(ticket, 'ready');
+  follower.waiting();
+  await q.restart();
+  await q.call('start');
+  follower.waiting();
+  q.store.action(ticket, 'reopen', { actor, text: '合入前修改' });
+  follower.waiting();
+  await q.dispatch(ticket, { dynamic: false, paths: [file], ue: false, resumeFrom: initial.job });
+  const rework = await q.wait(ticket);
+  assert.equal(rework.id, start.id);
+  assert.equal(rework.cwd, start.cwd);
+  assert.equal(q.read(file, rework.cwd), 'first draft');
+  follower.waiting();
+  q.write(file, 'final version', rework.cwd);
+  rework.send(review(file));
+  await q.op(await q.wait(ticket, 'ready'), 'load');
+  follower.waiting();
+  await q.op(await q.item(ticket), 'pass', { note: '第二轮通过' });
+  const passed = await q.item(ticket);
+  follower.waiting();
+  q.write('.git/index.lock', 'other process');
+  try {
+    await assert.rejects(q.op(passed, 'publish'), /占用/);
+    assert.equal(q.git('rev-parse', 'HEAD'), passed.plan.target);
+    follower.waiting();
+  } finally {
+    unlinkSync(join(q.cwd, '.git/index.lock'));
+  }
+  const retry = await q.item(ticket);
+  assert.equal(retry.state, 'passed');
+  await q.op(retry, 'publish');
+  await follower.started(passed.plan.candidate, file, 'final version');
+  assert.equal(q.store.get(ticket).status, 'review');
+  assert.equal(q.store.get(ticket).events.filter(e => e.action === 'merge').length, 1);
+});
+
+test('interrupted publication protects the applied candidate and blocks new checkouts until reconciliation', async t => {
+  const q = await setup(t);
+  const ticket = q.create('合入中断'), file = 'Art/Splash.png';
+  await q.dispatch(ticket, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(ticket);
+  q.write(file, 'splash', turn.cwd);
+  turn.send(review(file));
+  await q.op(await q.wait(ticket, 'ready'), 'load');
+  await q.op(await q.item(ticket), 'pass', { note: '通过' });
+  const passed = await q.item(ticket);
+  // Power loss after the branch advanced, before the SQLite transaction.
+  q.store.control((s, tx) => s.versions.edit(s.versions.get(passed.job), 'publishing', {}, tx.now));
+  q.git('merge', '--ff-only', passed.plan.candidate);
+  await q.restart();
+  await q.call('start');
+  const follower = q.create('等待入账');
+  await q.dispatch(follower);
+  const pending = await q.wait(ticket, 'passed');
+  assert.ok(pending.interrupted);
+  assert.equal(q.center.snapshot(q.project).jobs.find(j => j.ticket === follower).status, 'queued');
+  await assert.rejects(q.op(pending, 'withdraw', { confirm: pending.tip }), /已进入目标分支/);
+  await assert.rejects(q.op(pending, 'retry'), /已进入目标分支/);
+  assert.throws(() => q.store.action(ticket, 'reopen', { actor, text: '返工' }), /重试合入/);
+  assert.deepEqual(retained(q, ticket), [file]);
+  await q.op(pending, 'publish');
+  const next = await q.wait(follower);
+  assert.equal(q.read(file, next.cwd), 'splash');
+  assert.equal(q.git('rev-parse', 'HEAD'), passed.plan.candidate);
+  assert.equal(q.store.get(ticket).events.filter(e => e.action === 'merge').length, 1);
+  assert.deepEqual(retained(q, ticket), []);
+  next.send(review());
+  await q.wait(follower, 'empty');
+});
+
+test('agent slot persists after a failed UE main build, retry builds the same commit once without another merge', async t => {
+  const q = await setup(t, { automatic: true });
+  addUE(q);
+  useMainBuilder(q, 42);
+  await q.call('limits', { limit: 1, ueLimit: 1 });
+  const ticket = q.create('合入后编译失败'), file = 'Source/A.cpp';
+  await q.dispatch(ticket, { dynamic: false, paths: [file], ue: true });
+  const edit = await q.wait(ticket);
+  const follower = await queueFollower(q);
+  q.write(file, 'compiled change', edit.cwd);
+  edit.send(review(file));
+  const merged = await q.wait(ticket, 'merged');
+  assert.equal(merged.mainBuild.state, 'failed');
+  assert.equal(merged.canRetryBuild, true);
+  assert.equal(q.git('rev-parse', 'HEAD'), merged.merged);
+  follower.waiting();
+  await q.restart();
+  useMainBuilder(q, 0);
+  await q.call('start');
+  follower.waiting();
+  const pending = await q.wait(ticket, 'merged');
+  assert.equal(pending.canRetryBuild, true);
+  const retry = q.op(pending, 'retry-build');
+  follower.waiting();
+  await retry;
+  await follower.started(merged.merged, file, 'compiled change');
+  const rebuilt = await q.wait(ticket, 'merged');
+  assert.equal(rebuilt.mainBuild.state, 'succeeded');
+  assert.ok(!rebuilt.canRetryBuild);
+  assert.equal(rebuilt.merged, merged.merged);
+  assert.equal(q.git('rev-parse', 'HEAD'), merged.merged);
+  assert.equal(q.store.get(ticket).status, 'review');
+  assert.equal(q.store.get(ticket).events.filter(e => e.action === 'merge').length, 1);
+  await assert.rejects(q.op(rebuilt, 'retry-build'));
+  const runs = q.read('Saved/main-build.jsonl').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(runs.map(r => [r.head, r.candidate, r.source]),
+    Array(2).fill([merged.merged, merged.merged, 'compiled change']));
+});
+
+test('agent slot is reused by a repair of a failed main build and released when its descendant builds', async t => {
+  const q = await setup(t, { automatic: true });
+  addUE(q);
+  useMainBuilder(q, 42);
+  await q.call('limits', { limit: 1, ueLimit: 1 });
+  const ticket = q.create('退回修正编译错误'), file = 'Source/A.cpp';
+  const options = { dynamic: false, paths: [file], ue: true };
+  await q.dispatch(ticket, options);
+  const first = await q.wait(ticket);
+  const follower = await queueFollower(q);
+  q.write(file, 'broken code', first.cwd);
+  first.send(review(file));
+  const failed = await q.wait(ticket, 'merged');
+  assert.equal(failed.mainBuild.state, 'failed');
+  assert.throws(() => q.store.action(ticket, 'accept', { actor }), /编译/);
+  q.store.action(ticket, 'reopen', { actor, text: '请修复编译错误' });
+  follower.waiting();
+  useMainBuilder(q, 0);
+  await q.dispatch(ticket, { ...options, resumeFrom: failed.job });
+  const fix = await q.wait(ticket);
+  const { job } = await q.item(ticket);
+  assert.equal(fix.id, first.id);
+  assert.notEqual(fix.cwd, first.cwd);
+  assert.equal(fix.grant.workspace.base, failed.merged);
+  assert.equal(q.read(file, fix.cwd), 'broken code');
+  follower.waiting();
+  q.write(file, 'fixed code', fix.cwd);
+  fix.send(review(file));
+  const repaired = await awaitHistory(q, job, row => !!row?.merged);
+  await follower.started(repaired.merged, file, 'fixed code');
+  const { items } = await q.list();
+  const original = items.find(v => v.job === failed.job);
+  const latest = items.find(v => v.job === job);
+  assert.equal(q.git('rev-parse', repaired.merged + '^'), failed.merged);
+  assert.equal(original.mainBuild.commit, repaired.merged);
+  assert.equal(original.mainBuild.state, 'succeeded');
+  assert.equal(original.canRetryBuild, false);
+  assert.equal(latest.mainBuild.state, 'succeeded');
+  assert.equal(latest.awaitingAcceptance, true);
+  const runs = q.read('Saved/main-build.jsonl').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(runs.map(r => [r.head, r.source]), [[failed.merged, 'broken code'], [repaired.merged, 'fixed code']]);
+  assert.equal(q.store.action(ticket, 'accept', { actor }).status, 'done');
+  q.store.action(ticket, 'reopen', { actor, text: '下一轮' });
+  assert.equal(q.center.snapshot(q.project).available.find(row => row.id === ticket).resumeFrom, job);
+  await q.dispatch(ticket, { ...options, resumeFrom: job });
+  const continued = await q.wait(ticket);
+  assert.equal(continued.id, first.id);
+  assert.equal(continued.grant.workspace.base, repaired.merged);
+  continued.send(review());
+  await q.wait(ticket, 'empty');
+});
+
+async function deliver(q, ticket, file, contents, resumeFrom) {
+  await q.dispatch(ticket, { dynamic: false, paths: [file], ue: false, resumeFrom });
+  const turn = await q.wait(ticket);
+  q.write(file, contents, turn.cwd);
+  turn.send(review(file));
+  const ready = await q.wait(ticket, 'ready');
+  await q.approve(ready);
+  q.store.action(ticket, 'accept', { actor });
+  return { ...ready, session: turn.id };
+}
+
+async function awaitHistory(q, job, predicate) {
+  let row;
+  for (let i = 0; i < 600; ++i) {
+    q.center.pump();
+    row = (await q.call('work/history')).items.find(item => item.job === job);
+    if (predicate(row)) return row;
+    await sleep(100);
+  }
+  assert.fail('history timeout ' + JSON.stringify(row));
+}
+
+test('history retention is per project, pinned and busy worktrees survive, retirement keeps resume across restart', async t => {
+  const q = await setup(t);
+  const retention = { autoRecycle: true, retentionDays: 3 };
+  assert.deepEqual(q.center.snapshot(q.project).retention, retention);
+  await assert.rejects(q.call('retention', { ...retention, retentionDays: -1 }), /保留天数/);
+  const id = q.create('保留和续接');
+  const first = await deliver(q, id, 'Source/B.cpp', 'original');
+  await cacheResult(q, first.job);
+  const item = (await q.call('work/history')).items[0];
+  assert.equal(item.dueAt - item.acceptedAt, 3 * 86400000);
+  const stamp = { job: item.job, updated: item.updated };
+  await q.call('work/pin', { ...stamp, pinned: true });
+  await assert.rejects(q.call('work/pin', { ...stamp, pinned: false }), /已变化/);
+  await q.call('retention', { ...retention, previous: retention, retentionDays: 0 });
+  await assert.rejects(q.call('retention', { ...retention, previous: retention }), /设置已更新/);
+  const other = q.store.createProject({ name: '独立设置' });
+  assert.deepEqual(q.center.snapshot(other.id).retention, retention);
+  const active = q.create('正在运行');
+  await q.dispatch(active, { dynamic: false, paths: ['notes.md'], ue: false });
+  const pending = await q.wait(active);
+  const pinned = (await q.call('work/history')).items[0];
+  assert.ok(pinned.pinned && existsSync(first.task.path));
+  await q.call('work/pin', { job: item.job, updated: pinned.updated, pinned: false });
+  assert.equal(q.center.workshop.recycling, undefined);
+  q.write('Saved/QA/source.blend', 'unique', first.task.path);
+  pending.send(review());
+  await q.wait(active, 'empty');
+  await q.call('retention', { autoRecycle: true, retentionDays: 0 });
+  const row = await awaitHistory(q, first.job, v => v.recycle?.state && v.recycle.state !== 'running');
+  assert.equal(row.recycle.state, 'done', row.recycle.reason);
+  assert.equal(existsSync(first.task.path), false);
+  assert.equal(q.read('Saved/QA/source.blend', row.recycle.archive), 'unique');
+  assert.equal(q.git('rev-parse', first.task.name), first.tip);
+  assert.ok(row.retiredAt && row.canUndo && q.store.get(id).hasHistory);
+  await q.restart();
+  assert.equal(q.center.snapshot(q.project).retention.retentionDays, 0);
+  q.store.action(id, 'reopen', { actor, text: '继续' });
+  assert.equal(q.center.snapshot(q.project).available.find(t => t.id === id).resumeFrom, first.job);
+  q.write('notes.md', 'fresh head');
+  q.git('commit', '-am', 'next');
+  await q.dispatch(id, { dynamic: false, paths: ['Source/B.cpp'], ue: false, resumeFrom: first.job });
+  await q.call('start');
+  const next = await q.wait(id);
+  assert.equal(next.id, first.session);
+  assert.equal(next.handoff.job, first.job);
+  assert.equal(next.handoff.merged, first.plan.candidate);
+  assert.deepEqual(next.handoff.files, ['Source/B.cpp']);
+  assert.match(next.handoff.summary, /已实现/);
+  assert.notEqual(next.cwd, first.task.path);
+  assert.equal(q.read('notes.md', next.cwd), 'fresh head');
+  next.send(review());
+  await q.wait(id, 'empty');
+});
+
+test('history undo and redo across retired rounds use new manual deliveries and leave the original conversation intact', async t => {
+  const q = await setup(t);
+  const ticket = q.create('两轮合入');
+  const opts = { ticket, mode: 'all', actor };
+  const first = await deliver(q, ticket, 'Source/B.cpp', 'one');
+  await cacheResult(q, first.job);
+  q.store.action(ticket, 'reopen', { actor, text: '第二轮' });
+  const last = await deliver(q, ticket, 'Source/B.cpp', 'two', first.job);
+  await cacheResult(q, last.job);
+  assert.equal(first.session, last.session);
+  for (const v of (await q.list()).items) await q.op(v, 'retire', { confirm: v.tip });
+  assert.ok((await q.call('work/history')).items.every(v => v.retiredAt && v.canUndo));
+  const preview = body => q.call('work/history-preview', body);
+  const apply = (body, token) => q.call('work/history-apply', { ...body, token });
+  assert.deepEqual((await preview({ ...opts, mode: 'latest' })).jobs, [last.job]);
+  const original = await preview(opts);
+  assert.deepEqual(original.jobs, [last.job, first.job]);
+  assert.deepEqual(original.files, ['Source/B.cpp']);
+  await assert.rejects(apply({ ...opts, mode: 'job', job: last.job }, original.token), /预览/);
+  q.write('notes.md', 'keep me');
+  q.git('commit', '-am', 'other work');
+  await assert.rejects(apply(opts, original.token), /主线已变化/);
+  assert.equal(q.read('Source/B.cpp'), 'two');
+  const order = await apply(opts, (await preview(opts)).token);
+  const pending = await q.wait(order.ticket, 'ready');
+  assert.ok(pending.manualOnly && pending.operation.ticket === ticket);
+  assert.throws(() => q.store.action(ticket, 'reopen', { actor, text: '并发' }), /关联/);
+  await assert.rejects(preview(opts), /待合入/);
+  await q.op(pending, 'load');
+  await q.op(await q.item(order.ticket), 'pass', { note: '验证反向结果' });
+  q.validators.clear();
+  q.center.pump();
+  const passed = await q.item(order.ticket);
+  assert.equal(passed.state, 'passed');
+  assert.equal(q.read('Source/B.cpp'), 'two');
+  await q.op(passed, 'publish');
+  assert.equal(q.read('Source/B.cpp'), 'base\n');
+  assert.equal(q.read('notes.md'), 'keep me');
+  const rows = (await q.call('work/history')).items.filter(v => v.ticket === ticket);
+  assert.ok(rows.every(v => !v.canUndo && v.canRedo && v.undoneBy === order.job));
+  await assert.rejects(preview(opts), /已撤销/);
+  await q.restart();
+  await q.call('start');
+  const restore = { ...opts, mode: 'redo', job: order.job };
+  const redo = await apply(restore, (await preview(restore)).token);
+  await q.approve(await q.wait(redo.ticket, 'ready'));
+  assert.equal(q.read('Source/B.cpp'), 'two');
+  assert.equal(q.read('notes.md'), 'keep me');
+  await assert.rejects(preview(restore), /已恢复/);
+  const single = { ...opts, mode: 'job', job: last.job };
+  const cancel = await apply(single, (await preview(single)).token);
+  const ready = await q.wait(cancel.ticket, 'ready');
+  await q.op(ready, 'withdraw', { confirm: ready.tip });
+  assert.equal(q.store.get(cancel.ticket).status, 'done');
+  q.store.action(ticket, 'reopen', { actor, text: '继续第三轮' });
+  assert.equal(q.center.snapshot(q.project).available.find(row => row.id === ticket).resumeFrom, last.job);
+});
+
+test('history text conflict creates an unassigned resolution ticket and requires separate review before merge', async t => {
+  const q = await setup(t);
+  const file = 'Source/B.cpp';
+  const ticket = q.create('文本冲突');
+  const first = await deliver(q, ticket, file, 'delivery\n');
+  await cacheResult(q, first.job);
+  q.write(file, 'delivery with follow-up\n');
+  q.git('commit', '-am', 'later changes');
+  const body = { ticket, mode: 'latest', actor };
+  const preview = await q.call('work/history-preview', body);
+  assert.deepEqual(preview.conflicts, [file]);
+  assert.equal(preview.canResolve, true);
+  const apply = { ...body, token: preview.token };
+  await assert.rejects(q.call('work/history-apply', apply), /冲突/);
+  const order = await q.call('work/history-apply', { ...apply, resolve: true });
+  assert.equal(order.needsDispatch, true);
+  assert.equal(q.store.get(order.ticket).status, 'open');
+  assert.equal(q.turns.size, 0);
+  assert.equal((await q.call('work/history')).items[0].pending, order.ticket);
+  assert.throws(() => q.store.action(order.ticket, 'claim', { actor }), /控制中心/);
+  await assert.rejects(q.call('work/history-preview', body), /待合入/);
+  await q.dispatch(order.ticket, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(order.ticket);
+  q.write(file, 'base with follow-up\n', turn.cwd);
+  turn.send(review(file));
+  const check = await q.wait(order.ticket, 'attention');
+  assert.ok(check.operation.resolve);
+  assert.equal(q.read(file), 'delivery with follow-up\n');
+  await assert.rejects(q.op(check, 'load'), /当前阶段/);
+  const diff = await q.call('work/diff', { job: check.job, path: file, resolution: true });
+  assert.match(diff.diff, /base with follow-up/);
+  await q.op(check, 'confirm-scope', { note: '保留后续修改' });
+  await q.approve(await q.wait(order.ticket, 'ready'));
+  assert.equal(q.read(file), 'base with follow-up\n');
+  const redo = await q.call('work/history-preview', { ...body, mode: 'redo', job: check.job });
+  assert.deepEqual(redo.conflicts, []);
+  assert.equal(redo.tree, q.git('rev-parse', preview.head + '^{tree}'));
+});
 
 test('an external commit revives a legacy Git status block without manual retry', async t => {
   const q = await setup(t);
@@ -228,10 +606,13 @@ test('ordinary delivery checks a real checkout, merges without a click, then wai
 });
 
 const pch = 'Intermediate/Build/Win64/SharedPCH.h.pch';
+const moduleBase = 'Binaries/Win64/UnrealEditor-Gameplay';
+const pdb = moduleBase + '.pdb';
 function addUE(q) {
   q.write('Test.uproject', '{}');
-  q.write('.gitignore', 'Saved/\nIntermediate/\n');
-  q.git('add', 'Test.uproject', '.gitignore');
+  q.write('Source/Gameplay/Gameplay.Build.cs', 'rules');
+  q.write('.gitignore', 'Saved/\nIntermediate/\nBinaries/\n');
+  q.git('add', 'Test.uproject', 'Source/Gameplay/Gameplay.Build.cs', '.gitignore');
   q.git('commit', '-qm', 'UE fixture');
 }
 
@@ -247,17 +628,25 @@ async function cacheResult(q, job) {
 test('accepted caches survive restart as pending, wait for another agent, then clean only the accepted worktree', async t => {
   const q = await setup(t, { automatic: true });
   addUE(q);
+  function build(cwd) {
+    q.write(moduleBase + '.dll', 'module', cwd);
+    q.write(pdb, 'symbols', cwd);
+  }
   const first = q.create('已合入'), other = q.create('工作中');
-  const opt = { dynamic: false, paths: ['Intermediate', 'Source/A.cpp'], ue: true };
+  const opt = { dynamic: false, paths: ['Intermediate', 'Binaries', 'Source/A.cpp'], ue: true };
   await q.dispatch(first, opt);
   const turn = await q.wait(first);
   q.write('Source/A.cpp', 'delivered', turn.cwd);
   q.write(pch, 'task cache', turn.cwd);
+  build(turn.cwd);
   turn.send(review('Source/A.cpp'));
   const v = await q.wait(first, 'merged');
   assert.equal(v.cacheCleanup, undefined);
+  assert.equal(q.read(pdb, turn.cwd), 'symbols');
   q.write(pch, 'verification cache', v.verifyPath);
   q.write(pch, 'main cache');
+  build(v.verifyPath);
+  build(q.cwd);
   await q.call('pause');
   const done = q.store.action(first, 'accept', { actor });
   assert.equal((await q.list()).items[0].cacheCleanup.state, 'pending');
@@ -267,15 +656,22 @@ test('accepted caches survive restart as pending, wait for another agent, then c
   await q.call('start');
   const active = await q.wait(other);
   q.write(pch, 'other cache', active.cwd);
+  build(active.cwd);
   assert.equal(q.read(pch, turn.cwd), 'task cache');
+  assert.equal(q.read(pdb, turn.cwd), 'symbols');
   assert.equal(q.center.workshop.cleaning, undefined);
   active.send(review());
   const next = await q.wait(other, 'empty');
   const saved = await cacheResult(q, v.job);
   assert.equal(saved.state, 'done', JSON.stringify(saved));
-  assert.equal(saved.files, 1);
-  assert.equal(saved.bytes, 10);
+  assert.equal(saved.files, 2);
+  assert.equal(saved.pdbFiles, 1);
+  assert.match(saved.message, /其中 1 个 \.pdb/);
+  assert.equal(saved.bytes, 17);
   assert.equal(existsSync(join(turn.cwd, pch)), false);
+  assert.equal(existsSync(join(turn.cwd, pdb)), false);
+  assert.equal(q.read(moduleBase + '.dll', turn.cwd), 'module');
+  for (const dir of [active.cwd, v.verifyPath, q.cwd]) assert.equal(q.read(pdb, dir), 'symbols');
   assert.equal(q.read(pch, active.cwd), 'other cache');
   assert.equal(q.read(pch, v.verifyPath), 'verification cache');
   assert.equal(q.read(pch), 'main cache');
@@ -293,6 +689,7 @@ test('accepted caches survive restart as pending, wait for another agent, then c
   await q.call('start');
   assert.equal((await cacheResult(q, next.job)).state, 'skipped');
   assert.equal(q.read(pch, active.cwd), 'other cache');
+  assert.equal(q.read(pdb, active.cwd), 'symbols');
 });
 
 test('a temporary cache lock survives restart and retries automatically without changing acceptance', async t => {
@@ -470,8 +867,13 @@ test('two real jobs on one file produce a linked conflict ticket, independent re
   assert.throws(() => q.store.action(merge, 'claim', { actor }), /工作区/);
   assert.throws(() => q.store.action(b, 'reopen', { actor, text: 'uncoordinated' }), /合并需求/);
   assert.equal(q.store.list({project:q.project}).length, 3);
+  // Only the second delivery is still in flight. Its repair must reuse its
+  // slot, even if the operator has since lowered the capacity to one.
+  await q.call('limits', { limit: 1, ueLimit: 1 });
+  assert.equal(q.center.snapshot(q.project).active, 1);
   await q.dispatch(merge, { ...params, paths: [file, 'Tests/Camera.test.cpp'] });
   const fixer = await q.wait(merge);
+  assert.equal(q.center.snapshot(q.project).active, 1);
   assert.equal(fixer.grant.workspace.repair.incoming, blocked.tip);
   for (const id of [a,b]) {
     const snapshot = JSON.parse((await fixer.source.call({ ticket: id })).text);
@@ -486,6 +888,7 @@ test('two real jobs on one file produce a linked conflict ticket, independent re
   q.write('Tests/Camera.test.cpp', 'test both behaviors\n', fixer.cwd);
   fixer.send(review(file, 'Tests/Camera.test.cpp'));
   const attention = await q.wait(merge, 'attention');
+  assert.equal(q.center.snapshot(q.project).active, 1);
   assert.deepEqual(attention.plan.resolution.tests, ['Tests/Camera.test.cpp']);
   assert.deepEqual(attention.plan.resolution.extra, ['Tests/Camera.test.cpp']);
   await assert.rejects(q.op(attention, 'load'), /阶段/);
@@ -493,6 +896,7 @@ test('two real jobs on one file produce a linked conflict ticket, independent re
   assert.match(diff.diff, /-<<<<<<<.*\n/);
   await q.op(attention, 'confirm-scope', { note: '已检查新增测试，同时覆盖双方功能' });
   await q.approve(await q.wait(merge, 'ready'));
+  assert.equal(q.center.snapshot(q.project).active, 0);
   assert.equal(q.read(file), '保留任务 A 和任务 B\n');
   const resolved = (await q.list()).items.find(v => v.ticket === b);
   assert.deepEqual(resolved.plan.conflicts, []);
@@ -713,6 +1117,134 @@ test('an updated map fast-forwards the same session and preserves work from earl
   assert.equal(q.read(script), 'new script');
   assert.equal(q.read(source), 'local edit');
   assert.deepEqual((await q.list()).locks, []);
+});
+
+test('workspace sync merges separate edits in the same file before granting the updated map', async t => {
+  const q = await setup(t);
+  addUE(q);
+  const id = q.create('水面脚本与新地图');
+  const source = 'Source/A.cpp', map = 'Content/L.umap';
+  const original = q.read(source);
+  await q.dispatch(id);
+  const first = await q.wait(id);
+  first.send(claim([source]));
+  const edit = await q.wait(id);
+  q.write(source, original.replace('one', 'local draft'), edit.cwd);
+  q.write(source, original.replace('five', 'main change'));
+  q.write(map, 'new landscape');
+  q.git('commit', '-qam', 'landscape and shared source');
+  const head = q.git('rev-parse', 'HEAD');
+  edit.send(claim([map]));
+  const updated = await q.wait(id);
+  const { grant, cwd } = updated;
+  assert.equal(updated.id, first.id);
+  assert.equal(cwd, first.cwd);
+  assert.equal(grant.workspace.refreshedFrom, first.grant.workspace.base);
+  assert.equal(grant.workspace.base, head);
+  assert.equal(q.git('-C', cwd, 'rev-parse', 'HEAD'), head);
+  assert.equal(q.git('-C', cwd, 'diff', '--cached', '--name-only'), '');
+  assert.equal(grant.phase, edit.grant.phase + 1);
+  assert.equal(grant.ue, true);
+  assert.ok(grant.mcpPort);
+  assert.deepEqual(grant.paths, [map]);
+  assert.deepEqual(grant.git.pending, [source]);
+  assert.deepEqual(retained(q, id), [map]);
+  const merged = original.replace('one', 'local draft').replace('five', 'main change');
+  assert.equal(q.read(map, cwd), 'new landscape');
+  assert.equal(q.read(source, cwd), merged);
+  assert.equal(q.read(source), original.replace('five', 'main change'));
+  const { job } = await q.item(id);
+  const recorded = q.store.control(s => s.gitState(job));
+  assert.equal(recorded.base.head, head);
+  assert.equal(recorded.phase, grant.phase);
+  assert.deepEqual(recorded.pending.map(([name]) => name), [source]);
+  q.write(map, 'new landscape with water', cwd);
+  updated.send(review(map, source));
+  await q.approve(await q.wait(id, 'ready'));
+  assert.equal(q.read(source), merged);
+  assert.equal(q.read(map), 'new landscape with water');
+  assert.deepEqual(retained(q, id), []);
+});
+
+test('workspace sync conflict keeps prior work and the slot, releases the new map and resumes after a main fix', async t => {
+  const q = await setup(t);
+  addUE(q);
+  const id = q.create('复查水面冲突');
+  const source = 'Source/A.cpp', map = 'Content/L.umap', owned = 'Content/Water.uasset';
+  const original = q.read(source);
+  const local = original.replace('one', 'local draft');
+  q.write(owned, 'material\0base');
+  q.git('add', owned);
+  q.git('commit', '-qm', 'material');
+  await q.dispatch(id);
+  const first = await q.wait(id);
+  first.send(claim([source, owned]));
+  const edit = await q.wait(id);
+  q.write(source, local, edit.cwd);
+  q.write(owned, 'material\0edited', edit.cwd);
+  q.write(source, original.replace('one', 'conflicting edit'));
+  q.write(map, 'new landscape');
+  q.git('commit', '-qam', 'main edit conflicts with draft');
+  edit.send(claim([map]));
+  const held = await expectHeld(q, id, /冲突.*A\.cpp/);
+  assert.equal(held.canSync, true);
+  assert.equal(held.ue, false);
+  assert.ok(!held.mcpPort);
+  assert.deepEqual(held.paths, []);
+  const snapshot = q.center.snapshot(q.project);
+  assert.equal(snapshot.ueActive, 0);
+  assert.equal(snapshot.active, 1);
+  assert.deepEqual(snapshot.agentSlots.map(s => [s.job, s.stage]), [[held.id, 'held']]);
+  assert.equal(q.store.control(s => s.job(held.id).session), first.id);
+  assert.equal(q.git('-C', edit.cwd, 'rev-parse', 'HEAD'), first.grant.workspace.base);
+  assert.equal(q.read(map, edit.cwd), 'map');
+  assert.equal(q.read(source, edit.cwd), local);
+  assert.equal(q.read(owned, edit.cwd), 'material\0edited');
+  assert.deepEqual(retained(q, id), [owned]);
+  const sync = updatedAt => q.call('jobs/' + held.id + '/sync-resume', { updatedAt, text: '核对最新基线' });
+  await assert.rejects(sync(held.updatedAt - 1), { status: 409 });
+  assert.equal(q.store.control(s => s.job(held.id).status), 'held');
+
+  // A real second agent must be able to claim the unused map while the
+  // original worktree and its changed material are still on hold.
+  const other = q.create('检查地图');
+  await q.dispatch(other, { dynamic: false, paths: [map], ue: true });
+  const visitor = await q.wait(other);
+  assert.equal(q.read(map, visitor.cwd), 'new landscape');
+  assert.deepEqual(retained(q, other), [map]);
+  assert.deepEqual(retained(q, id), [owned]);
+  visitor.send(review());
+  await q.wait(other, 'empty');
+
+  q.write(source, original.replace('five', 'main fix'));
+  q.git('commit', '-qam', 'resolve overlap on main');
+  const head = q.git('rev-parse', 'HEAD');
+  // A reservation without a matching grant receipt cannot be dropped
+  // just because a manual sync succeeded.
+  const earlier = 'Content/Unverified.uasset';
+  q.store.control((s, tx) => s.versions.reserve({
+    project: q.project, ticket: id, isolated: true, paths: [earlier],
+  }, tx.now));
+  await sync(held.updatedAt);
+  const resumed = await q.wait(id);
+  assert.equal(resumed.id, first.id);
+  assert.equal(resumed.cwd, edit.cwd);
+  assert.equal(resumed.grant.workspace.base, head);
+  assert.equal(resumed.grant.workspace.refreshedFrom, first.grant.workspace.base);
+  assert.equal(resumed.grant.readOnly, true);
+  assert.equal(resumed.grant.ue, false);
+  assert.deepEqual(resumed.grant.paths, []);
+  assert.deepEqual(resumed.grant.git.pending.sort(), [owned, source]);
+  assert.equal(q.read(map, resumed.cwd), 'new landscape');
+  assert.equal(q.read(source, resumed.cwd), local.replace('five', 'main fix'));
+  assert.equal(q.read(owned, resumed.cwd), 'material\0edited');
+  assert.deepEqual(retained(q, id), [earlier, owned]);
+  resumed.send(review(source, owned));
+  await q.approve(await q.wait(id, 'ready'));
+  assert.equal(q.read(source), local.replace('five', 'main fix'));
+  assert.equal(q.read(owned), 'material\0edited');
+  assert.deepEqual(retained(q, id), []);
+  assert.equal(q.center.snapshot(q.project).active, 0);
 });
 
 test('restart preserves the UE lane, rejects stale verification and reuses a clean checkout only', async t => {
@@ -940,6 +1472,7 @@ test('directory assets are locked before an interrupted session resumes and on d
 
 test('directory assets recheck an already retained file on a second resume', async t => {
   const { q, id, turn } = await editModel(t, true);
+  await q.call('limits', { limit: 1, ueLimit: 1 });
   const stop = { status: 'blocked', result: '需人工确认', verification: '已保留现场' };
   turn.send(stop);
   const held = await expectHeld(q, id, /需人工确认/);
@@ -948,12 +1481,18 @@ test('directory assets recheck an already retained file on a second resume', asy
   assert.deepEqual(retained(q, id), model);
   resumed.send(stop);
   await expectHeld(q, id, /需人工确认/);
+  const follower = await queueFollower(q);
+  assert.equal(q.center.snapshot(q.project).agentSlots[0].stage, 'held');
   q.write(model[0], 'new producer work');
   await q.call('jobs/' + held.id + '/resume');
   await expectHeld(q, id, /正式工程/);
   assert.deepEqual(retained(q, id), model);
   assert.equal(q.read(model[0], turn.cwd), 'offline\0' + model[0]);
   assert.equal(q.read(model[0]), 'new producer work');
+  follower.waiting();
+  await q.call('jobs/' + held.id + '/handoff');
+  assert.equal(q.center.snapshot(q.project).active, 0);
+  assert.deepEqual(retained(q, id), []);
 });
 
 test('directory assets preserve an ignored name collision in the main checkout', async t => {
@@ -970,8 +1509,25 @@ test('directory assets preserve an ignored name collision in the main checkout',
   assert.equal(q.git('-C', turn.cwd, 'rev-parse', 'HEAD'), turn.grant.workspace.base);
 });
 
+test('overlapping directory waits for asset discovery and publication before creating the next checkout', async t => {
+  const { q, id, turn } = await editModel(t);
+  const other = q.create('并行制作');
+  await q.dispatch(other, { dynamic: false, paths: ['Art'], ue: false });
+  const queued = () => q.center.snapshot(q.project).jobs.find(j => j.ticket === other);
+  assert.equal(queued().status, 'queued');
+  assert.deepEqual(queued().waitingFor, [id]);
+  turn.send(review(...model));
+  const ready = await q.wait(id, 'ready');
+  assert.deepEqual(queued().waitingFor, [id]);
+  await q.approve(ready);
+  const next = await q.wait(other);
+  assert.equal(q.read(model[0], next.cwd), 'offline\0' + model[0]);
+  next.send(review());
+  await q.wait(other, 'empty');
+});
+
 for (const [scenario, reason] of [
-  ['another owner', /占用|持有/], ['overlapping directory', /占用|持有/],
+  ['another owner', /占用|持有/],
   ['dirty main', /正式工程|主线/], ['committed main', /正式工程|主线/], ['branch switch', /分支/],
   ['missing editor grant', /通道/], ['outside grant', /未获授权/],
 ]) {
@@ -984,9 +1540,6 @@ for (const [scenario, reason] of [
       q.store.control((s, tx) => s.versions.reserve({
         project: q.project, ticket: other, isolated: true, paths: [model[1]],
       }, tx.now));
-    } else if (scenario === 'overlapping directory') {
-      await q.dispatch(other, { dynamic: false, paths: ['Art'], ue: false });
-      await q.wait(other);
     } else if (scenario === 'branch switch') {
       q.git('switch', '-qc', 'another-branch');
     } else if (scenario.endsWith(' main')) {
@@ -1054,4 +1607,204 @@ test('legacy directory assets reject a dirty main before launch and leave ordina
   assert.deepEqual(retained(q, id), []);
   assert.equal(q.read(model[1]), 'unsaved main');
   assert.equal(q.read(model[1], turn.cwd), 'offline\0' + model[1]);
+});
+
+test('asset cycle with a single editor replans just the last claim and keeps both sessions and locks', async t => {
+  const q = await setup(t);
+  q.write('Test.uproject', '{}');
+  q.git('add', 'Test.uproject');
+  q.git('commit', '-qm', 'fake game');
+  await q.call('limits', { limit: 2, ueLimit: 1 });
+  const a = q.create('贴图 A'), b = q.create('贴图 B');
+  const x = 'Content/X.uasset', y = 'Content/Y.uasset';
+  await q.dispatch(a);
+  await q.dispatch(b);
+  (await q.wait(a)).send(claim([x]));
+  const first = await q.wait(a);
+  q.write(x, 'asset A', first.cwd);
+  (await q.wait(b)).send(claim([y]));
+  const job = id => q.center.snapshot(q.project).jobs.find(j => j.ticket === id);
+  for (let n = 0; n < 500 && !job(b).request; n++) await sleep(60);
+  assert.ok(job(b).request);
+  first.send(claim([x, y]));
+  const second = await q.wait(b);
+  q.write(y, 'asset B', second.cwd);
+  second.send(claim([x, y]));
+  const replan = await q.wait(b);
+  assert.equal(replan.id, second.id);
+  assert.equal(replan.cwd, second.cwd);
+  assert.ok(replan.grant.readOnly);
+  assert.deepEqual(replan.grant.git.pending, [y]);
+  assert.equal(job(b).waitCycle.length, 3);
+  assert.deepEqual(job(a).waitingFor, [b]);
+  assert.equal(q.center.snapshot(q.project).active, 2);
+  assert.deepEqual(retained(q, a), [x]);
+  assert.deepEqual(retained(q, b), [y]);
+  replan.send(review(y));
+  await q.approve(await q.wait(b, 'ready'));
+  const next = await q.wait(a);
+  assert.equal(next.id, first.id);
+  assert.equal(q.read(x, next.cwd), 'asset A');
+  assert.equal(q.read(y, next.cwd), 'asset B');
+  next.send(review(x));
+  await q.approve(await q.wait(a, 'ready'));
+  assert.equal(q.center.snapshot(q.project).active, 0);
+  assert.deepEqual(q.center.snapshot(q.project).assetLocks, []);
+});
+
+test('a repair borrows the frozen parent asset without exposing its directory to a third job', async t => {
+  const q = await setup(t);
+  await q.call('limits', { limit: 1, ueLimit: 1 });
+  const a = q.create('原始需求'), file = 'Source/A.cpp', image = 'Art/Scene.png';
+  await q.dispatch(a, { dynamic: false, paths: [file, image], ue: false });
+  const first = await q.wait(a);
+  q.write(image, 'image', first.cwd);
+  q.write(file, 'task change\n', first.cwd);
+  q.write(file, 'main change\n');
+  q.git('commit', '-qam', 'parallel change');
+  first.send(review(file, image));
+  const parent = await q.wait(a, 'fixing');
+  const b = parent.repairTicket, c = q.create('第三方');
+  await q.dispatch(c, { dynamic: false, paths: [image], ue: false });
+  await q.dispatch(b);
+  const repair = await q.wait(b);
+  repair.send(claim([file, 'Art']));
+  const edit = await q.wait(b);
+  assert.equal(edit.id, repair.id);
+  assert.equal(q.read(image, edit.cwd), 'image');
+  assert.equal(q.center.snapshot(q.project).active, 1);
+  assert.deepEqual(retained(q, a), [image]);
+  assert.deepEqual(retained(q, b), []);
+  q.write(file, 'resolved\n', edit.cwd);
+  q.write(image, 'updated image', edit.cwd);
+  edit.send(claim([file, image]));
+  const finish = await q.wait(b);
+  assert.deepEqual(retained(q, a), [image]);
+  assert.deepEqual(retained(q, b), []);
+  assert.ok(q.center.snapshot(q.project).jobs.find(j => j.ticket === c).waitingFor.includes(a));
+  finish.send(review(file, image));
+  await q.approve(await q.wait(b, 'ready'));
+  const third = await q.wait(c);
+  assert.equal(q.read(image, third.cwd), 'updated image');
+  assert.equal(q.read(file, third.cwd), 'resolved\n');
+  assert.deepEqual(retained(q, a), []);
+  third.send(review());
+  await q.wait(c, 'empty');
+});
+
+test('restart after grant before launch verifies unused assets while keeping the same reservation and session', async t => {
+  const q = await setup(t);
+  const id = q.create('启动中断'), image = 'Art/Unused.png';
+  await q.dispatch(id);
+  const first = await q.wait(id);
+  await q.call('pause');
+  first.send(claim([image]));
+  await Promise.all([...q.center.runners.values()].map(r => r.done));
+  const job = q.store.control((s, tx) => {
+    const [waiting] = s.current();
+    s.grant(waiting, tx.now);
+    return waiting.id;
+  });
+  assert.deepEqual(retained(q, id), [image]);
+  await q.restart();
+  await Promise.all([...q.center.workshop.inflight]);
+  assert.ok(q.center.paused);
+  assert.deepEqual(retained(q, id), []);
+  const held = await expectHeld(q, id, /启动中断/);
+  assert.equal(held.id, job);
+  assert.deepEqual(held.paths, []);
+  assert.equal(q.center.snapshot(q.project).active, 1);
+  await q.call('start');
+  await q.call('jobs/' + job + '/resume');
+  const resumed = await q.wait(id);
+  assert.equal(resumed.id, first.id);
+  assert.ok(resumed.grant.readOnly);
+  resumed.send(review());
+  await q.wait(id, 'empty');
+});
+
+test('a failed provider connection after sync returns a clean new reservation', async t => {
+  const q = await setup(t);
+  const id = q.create('启动失败'), image = 'Art/New.png';
+  await q.dispatch(id);
+  const first = await q.wait(id);
+  q.center.providers.get('demo').create = async () => { throw Error('offline'); };
+  first.send(claim([image]));
+  const held = await expectHeld(q, id, /连接/);
+  assert.deepEqual(retained(q, id), []);
+  assert.deepEqual(held.paths, []);
+  assert.equal(q.center.snapshot(q.project).active, 1);
+  assert.equal(existsSync(join(first.cwd, image)), false);
+});
+
+test('prerequisites survive restart, reject cycles and wait without checkout through merge, not acceptance', async t => {
+  const q = await setup(t);
+  const a = q.create('前置'), b = q.create('后续'), file = 'Source/A.cpp';
+  await q.dispatch(b, { dependsOn: [a] });
+  await assert.rejects(q.dispatch(a, { dependsOn: [b] }), /循环/);
+  await q.restart();
+  await q.call('start');
+  assert.equal(q.center.snapshot(q.project).active, 0);
+  await q.dispatch(a, { dynamic: false, paths: [file], ue: false });
+  const edit = await q.wait(a);
+  q.write(file, 'merged\n', edit.cwd);
+  edit.send(review(file));
+  const ready = await q.wait(a, 'ready');
+  const queued = q.center.snapshot(q.project).jobs.find(j => j.ticket === b);
+  assert.deepEqual(queued.waitingFor, [a]);
+  assert.equal(queued.status, 'queued');
+  assert.ok(!q.store.control(s => s.versions.get(queued.id).task));
+  await q.approve(ready);
+  const next = await q.wait(b);
+  assert.equal(q.read(file, next.cwd), 'merged\n');
+  next.send(review());
+  await q.wait(b, 'empty');
+});
+
+test('resolve-sync reopens only a pre-delivery text conflict in the same session and publishes the result', async t => {
+  const q = await setup(t, { automatic: true });
+  const id = q.create('原会话协调同一行'), source = 'Source/A.cpp', other = 'Source/B.cpp';
+  await q.dispatch(id);
+  (await q.wait(id)).send(claim([source, other]));
+  const edit = await q.wait(id);
+  q.write(source, 'local line\n', edit.cwd);
+  q.write(other, 'prior work\n', edit.cwd);
+  q.write(source, 'external line\n');
+  q.git('commit', '-qam', 'external text');
+  const head = q.git('rev-parse', 'HEAD');
+  edit.send(claim([model[0]]));
+  const first = await expectHeld(q, id, /文本冲突/);
+  const path = 'jobs/' + first.id + '/';
+  await q.call(path + 'sync-resume', { updatedAt: first.updatedAt });
+  const held = await expectHeld(q, id, /文本冲突/);
+  assert.equal(held.canResolve, true);
+  assert.deepEqual(held.syncConflicts, [source]);
+  assert.deepEqual(retained(q, id), []);
+  assert.equal(q.read(source, edit.cwd), 'local line\n');
+  await assert.rejects(q.call(path + 'resolve-sync', { updatedAt: first.updatedAt }), { status: 409 });
+  await q.call(path + 'resolve-sync', { updatedAt: held.updatedAt });
+  const fix = await q.wait(id);
+  assert.equal(fix.id, edit.id);
+  assert.equal(fix.cwd, edit.cwd);
+  assert.equal(fix.grant.workspace.base, head);
+  assert.deepEqual(fix.grant.paths, [source]);
+  assert.equal(fix.grant.readOnly, false);
+  assert.equal(fix.grant.ue, false);
+  assert.match(q.read(source, fix.cwd), /^<<<<<<< [^\n]*\nlocal line\n=======\nexternal line\n>>>>>>> /);
+  assert.equal(q.read(source), 'external line\n');
+  fix.send(review(source, other));
+  const unresolved = await expectHeld(q, id, /冲突标记/);
+  assert.equal(unresolved.canSync, false);
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+  await q.call(path + 'resume');
+  const retry = await q.wait(id);
+  assert.equal(retry.id, edit.id);
+  assert.deepEqual(retry.grant.paths, [source]);
+  q.write(source, 'local and external\n', retry.cwd);
+  retry.send(review(source, other));
+  const merged = await q.wait(id, 'merged');
+  assert.equal(merged.job, first.id);
+  assert.equal(q.read(source), 'local and external\n');
+  assert.equal(q.read(other), 'prior work\n');
+  assert.equal(q.center.snapshot(q.project).active, 0);
 });

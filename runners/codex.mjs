@@ -1,5 +1,6 @@
 import { isAbsolute, relative } from 'node:path';
 import { connect, stop, executable } from './codex-rpc.mjs';
+import { mcpEnvironment } from './process.mjs';
 
 const LAB = 'Isolated QuestBoard check. Do not inspect any files, workspaces, or conversations. No tools except a single wait if explicitly requested. Do not change anything.';
 
@@ -163,11 +164,30 @@ function access(limited, permissions = {}) {
   return { network, roots, settings: { sandbox: limited ? 'read-only' : 'workspace-write', config } };
 }
 
-export async function createDriver({ cwd: root, bin, model, effort, tools = [] }, lab = false, transport = connect) {
+// The app-server environment alone is insufficient when a shell inherits
+// only core variables. Add just this grant to an existing allowlist, without
+// replacing the user's other shell settings or writing global configuration.
+function shellOverrides(port, policy) {
+  const config = {};
+  if (port == null) return config;
+  const env = mcpEnvironment(port);
+  for (const [name, value] of Object.entries(env)) {
+    config['shell_environment_policy.set.' + name] = value;
+  }
+  if (Object.values(policy?.filters ?? {}).includes('include')) {
+    for (const name of Object.keys(env)) config['shell_environment_policy.filters.' + name] = 'include';
+  } else if (policy?.include_only?.length) {
+    config['shell_environment_policy.include_only'] = [...new Set([...policy.include_only, ...Object.keys(env)])];
+  }
+  return config;
+}
+
+export async function createDriver({ cwd: root, bin, model, effort, tools = [], mcpPort, chat }, lab = false, transport = connect) {
   if (transport === connect && !bin) bin = await executable();
+  const port = lab ? undefined : mcpPort;
   const running = new Map();
   const readers = new Map((lab ? [] : tools).map(tool => [tool.name, tool]));
-  let halted;
+  let halted, shell;
   function halt(error) {
     if (halted) return;
     halted = error;
@@ -190,7 +210,7 @@ export async function createDriver({ cwd: root, bin, model, effort, tools = [] }
     } catch { return denied; }
   }
   const rpc = transport({
-    bin, lab, disconnected: halt,
+    bin, lab, mcpPort: port, disconnected: halt,
     callTool: readers.size ? callTool : undefined,
     notify(method, params) {
       if (method === 'account/updated' && params.authMode !== 'chatgpt') {
@@ -222,6 +242,9 @@ export async function createDriver({ cwd: root, bin, model, effort, tools = [] }
         case 'turn/started':
           task.turnId = turn.id;
           task.emit('start', '已收到执行开始事件');
+          break;
+        case 'item/agentMessage/delta':
+          if (chat) task.emit('delta', params.delta);
           break;
         case 'item/started':
         case 'item/completed': {
@@ -268,12 +291,16 @@ export async function createDriver({ cwd: root, bin, model, effort, tools = [] }
     // A phase boundary requires a fresh start/resume response confirming the effective sandbox.
     const limited = lab || readOnly;
     const grant = access(limited, lab ? undefined : permissions);
+    const autoReview = chat && !limited;
     const settings = {
-      cwd, model: model || undefined, modelProvider: 'openai', approvalPolicy: 'never',
+      cwd, model: model || undefined, modelProvider: 'openai',
+      ...(autoReview ? { approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' } : { approvalPolicy: 'never' }),
       ...grant.settings,
       ...(lab ? { developerInstructions: LAB } : { runtimeWorkspaceRoots: [cwd] }),
     };
+    if (chat?.instructions) settings.developerInstructions = chat.instructions;
     if (effort) settings.config.model_reasoning_effort = effort;
+    Object.assign(settings.config, shell);
     // The server persists specs on start and restores them on resume. Callbacks
     // are always bound locally to the current dispatch, never to stored content.
     if (!id && readers.size) {
@@ -301,7 +328,8 @@ export async function createDriver({ cwd: root, bin, model, effort, tools = [] }
     const threadId = result.thread?.id;
     const sandbox = result.sandbox;
     if (!threadId || (id && id !== threadId) || !result.cwd || relative(cwd, result.cwd)
-        || result.approvalPolicy !== 'never' || result.modelProvider !== 'openai'
+        || result.approvalPolicy !== settings.approvalPolicy || result.modelProvider !== 'openai'
+        || (autoReview && result.approvalsReviewer !== settings.approvalsReviewer)
         || sandbox?.type !== (limited ? 'readOnly' : 'workspaceWrite')
         || (sandbox.networkAccess ?? false) !== grant.network
         || !sameRoots(sandbox.writableRoots ?? [], grant.roots)
@@ -367,6 +395,7 @@ export async function createDriver({ cwd: root, bin, model, effort, tools = [] }
 
   try {
     const { config, account } = await initialize(rpc, root);
+    shell = shellOverrides(port, config.shell_environment_policy);
     const limits = await rpc.call('account/rateLimits/read');
     const info = subscription({ account, config, limits });
     checkReady();

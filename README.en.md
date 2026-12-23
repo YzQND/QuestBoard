@@ -19,6 +19,7 @@ QuestBoard borrows a familiar practice from game production. Each requirement be
 Five features support this workflow.
 
 - **Ticket board** — Keep priorities, reference material and acceptance criteria together with a record of every revision, from the initial request to final approval.
+- **[Discuss ideas](docs/guide.en.md#discuss-ideas)** — Chat with Codex, Claude Code or Antigravity about project files and existing tickets. Refine drafts, publish and choose who gets the work.
 - **Dynamic scheduling** — Coordinate agents based on ticket priority, resource availability and task dependencies. Assign work manually or enable automatic scheduling.
 - **Cross-platform collaboration** — Choose Codex, Claude Code, Google Antigravity or another ACP-compatible agent for each ticket in the same project.
 - **Version control** — Isolate parallel work in Git worktrees, merge changes automatically, coordinate conflict resolution, verify revisions and trace each delivery.

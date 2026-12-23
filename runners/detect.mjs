@@ -23,9 +23,9 @@ export function findCli(name, env = process.env, home = homedir()) {
 }
 
 // Inspect files only. Starting the board must never launch a model or request credentials.
-export async function detect() {
-  const result = {};
-  for (const [id, resolve] of [['codex', codex], ['claude', claude], ['antigravity', () => findCli('agy')]]) {
+export async function detect(antigravity = !!findCli('agy')) {
+  const result = { antigravity };
+  for (const [id, resolve] of [['codex', codex], ['claude', claude]]) {
     try {
       const file = await resolve();
       result[id] = file && (isAbsolute(file) ? runnable(file) : !!findCli(file));

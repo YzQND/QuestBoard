@@ -9,12 +9,14 @@ import { needsMainBuild } from './main-build.mjs';
 import { validateBuild } from './validator.mjs';
 import { assetWait, busyVersions } from './versions.mjs';
 import { LocalChanges } from './monitor.mjs';
+import { history, pinOrRetry, recycleNext, reverseDelivery, recordOperation } from './history.mjs';
 
 const errorText = e => e?.status || e?.safe ? e.message : '无法确认版本状态，请保留工作区并检查仓库';
 const versionPath = '/api/center/work/';
 const text = (value, max) => {
-  ensure(typeof value === 'string' && value.trim() && value.length <= max && !value.includes('\0'), '请填写有效的操作人和说明', 400);
-  return value.trim();
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  ensure(trimmed && value.length <= max && !value.includes('\0'), '请填写有效的操作人和说明', 400);
+  return trimmed;
 };
 
 function receipt(q, tx, v, message, touch = true) {
@@ -47,10 +49,12 @@ function acceptedWorkspace(q, v) {
 // A later attempt always rescans the workspace and checks acceptance again.
 export function cacheOutcome(previous, result, now) {
   const files = (previous.files ?? 0) + (result.files ?? 0);
+  const pdbFiles = (previous.pdbFiles ?? 0) + (result.pdbFiles ?? 0);
   const bytes = (previous.bytes ?? 0) + (result.bytes ?? 0);
   const retries = previous.retries ?? 0;
   const delay = result.retryable && [5, 15, 45][retries];
   const outcome = { requestedAt: previous.requestedAt, files, bytes, retries };
+  if (pdbFiles) outcome.pdbFiles = pdbFiles;
   if (result.reason) {
     outcome.reason = result.reason;
     outcome.lastFailure = { time: now, reason: result.reason };
@@ -61,7 +65,8 @@ export function cacheOutcome(previous, result, now) {
   }
   const amount = bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(2) + ' GiB'
     : bytes >= 2 ** 20 ? (bytes / 2 ** 20).toFixed(1) + ' MiB' : bytes + ' 字节';
-  const note = files ? '已清理 ' + files + ' 个缓存文件，合计 ' + amount : '未发现可自动清理的编译缓存';
+  const note = pdbFiles ? '已清理 ' + files + ' 个文件，其中 ' + pdbFiles + ' 个 .pdb，合计 ' + amount
+    : files ? '已清理 ' + files + ' 个缓存文件，合计 ' + amount : '未发现可自动清理的编译缓存';
   const state = result.state === 'done' ? 'done' : files ? 'partial' : 'skipped';
   const reason = result.retryable ? '缓存清理重试已用尽。' + result.reason : result.reason;
   const message = state === 'skipped' ? '已跳过缓存清理。' + reason :
@@ -113,7 +118,7 @@ function retarget(q, tx, project, head, onlyJob) {
     const reason = '主线已更新，等待重新组合并验证 ' + head;
     // A producer commit can resolve a dirty checkout. A new combination has
     // its own checks. Respect explicit releases and interrupted operations.
-    const manualOnly = !!(v.interrupted || (v.manualOnly && v.state !== 'passed'));
+    const manualOnly = !!(v.operation || (v.manualOnly && v.state !== 'passed'));
     q.versions.edit(v, 'waiting', { plan: null, evidence: null, verifyPath: null, scopeReview: null, gitAttempts: 0, retryAt: null, gitBlocked: false, manualOnly, reason }, tx.now);
     receipt(q, tx, v, reason);
   }
@@ -133,7 +138,7 @@ function reserveDiscovered(q, tx, job, files) {
   const current = q.job(job.id);
   if (current.phase !== job.phase || current.request || !['starting', 'running'].includes(current.status) ||
       q.versions.get(job.id)?.state !== 'editing') refuse('任务状态已变化，请刷新');
-  const occupied = locks(q, job.project).filter(lock => lock.ticket !== job.ticket);
+  const occupied = locks(q, job.project).filter(lock => lock.ticket !== job.ticket && lock.ticket !== current.repairOf);
   for (const file of files) {
     const other = occupied.find(lock => !lock.path || overlap(key(file), key(lock.path)));
     if (other) refuse('二进制资产已被需求 #' + other.ticket + ' 占用：' + file);
@@ -146,15 +151,34 @@ function canUseChannel(q, project, { publishing = false, stopped } = {}) {
   // Validators still run one at a time. Only jobs touching this
   // editor, its checkout or its shared caches need to wait for validation.
   const target = { project, ...q.settings(project) };
-  if (q.versions.lane() || q.manual().some(j => j.cwd && sameChannel(target, j))) return false;
-  const retained = q.versions.allLocks();
-  return !q.current().some(j => {
+  const manual = q.manual();
+  if (q.versions.lane() || manual.some(j => j.cwd && sameChannel(target, j))) return false;
+  const retained = !publishing && q.versions.allLocks();
+  const jobs = q.current();
+  const capacity = !publishing && q.capacity(jobs, manual);
+  return !jobs.some(j => {
     if (j.status === 'queued') return false;
+    // Never advance HEAD while a new checkout or phase is taking its baseline.
+    if (j.status === 'starting' && j.project === project) return true;
     // A waiter on a retained asset must not block the owner's verification.
-    if (j.request) return !publishing && !stopped?.has(j.provider) && j.request.ue && sameChannel(target, j) &&
+    if (j.request) return !publishing && !stopped?.has(j.provider) && capacity.available(j) && j.request.ue && sameChannel(target, j) &&
       !assetWait({ ...j, ...j.request }, retained);
     return (j.project === project && j.exclusive) || (j.ue && sameChannel(target, j));
   });
+}
+
+function pendingBuilds(q, v) {
+  return q.versions.pendingBuilds(v.project).filter(row => row.space === v.space &&
+    row.cwd === v.cwd && row.task.targetBranch === v.task.targetBranch);
+}
+
+function completeBuilds(q, tx, v, mainBuild) {
+  if (!mainBuild?.covered?.length || mainBuild.state !== 'succeeded') return;
+  for (const row of pendingBuilds(q, v)) {
+    if (!mainBuild.covered.includes(row.merged)) continue;
+    q.versions.edit(row, 'merged', { mainBuild, buildPending: false }, tx.now);
+    receipt(q, tx, row, mainBuild.message + ' · ' + mainBuild.commit, !q.has(row.ticket));
+  }
 }
 
 function checkVersion(q, tx, body) {
@@ -168,15 +192,20 @@ function checkVersion(q, tx, body) {
   return version;
 }
 
-// Both automatic and manual retries must claim the same editor and publish
-// exactly the candidate whose checkout (and optional validator) passed.
-function beginPublish(q, tx, v) {
+function beginPublish(q, tx, v, automatic = false) {
   ensure(v.state === 'passed' && v.evidence?.code === 0 && v.evidence.candidate === v.plan?.candidate &&
     v.evidence.target === v.plan.target, '候选版本或检查结果已改变，请重新组合');
   ensure(!v.plan.resolution?.reasons.length || v.scopeReview?.candidate === v.plan.candidate,
     '此合并修复范围尚未复核');
   ensure(!q.has(v.ticket) && tx.detail(v.ticket).status === 'review', '交付状态已改变');
-  ensure(canUseChannel(q, v.project, { publishing: true }), `请等待 ${channelLabel(v)}或手动接单结束`);
+  if (v.operation) {
+    ensure(v.plan.target === v.task.base && v.plan.candidate === v.tip, '主线已变化，请撤回后重新预览');
+    ensure(!q.current().some(j => j.project === v.project && j.status !== 'queued' && !j.request) &&
+      !q.manual().some(j => j.project === v.project),
+      '请等待工程内的任务结束后再合入撤销或恢复');
+  }
+  // Auto-integration already checked the channel and older waiters in this transaction.
+  if (!automatic) ensure(canUseChannel(q, v.project, { publishing: true }), `请等待 ${channelLabel(v)}或手动接单结束`);
   if (v.repair) ensure(q.versions.repairSource(v.ticket)?.job === v.repair.job, '合并需求原始版本已变化');
   return q.versions.edit(v, 'publishing', { reason: '', retryAt: null }, tx.now);
 }
@@ -206,17 +235,58 @@ export class Workshop {
     this.local.close();
   }
 
+  canSync(q, job) {
+    if (job.status !== 'held' || !job.session || !job.dynamic || !job.isolated || job.request ||
+        job.ue || job.mcpPort || job.building || job.exclusive) return false;
+    const v = q.versions.get(job.id);
+    const last = q.gitState(job.id);
+    return !!(v?.state === 'editing' && v.task && v.task.head === v.task.base && !v.files.length &&
+      !v.parent && !v.repair && !v.operation && v.space === q.versions.mode(job.project) &&
+      v.task.head === last?.base?.head && v.task.name === last.base.branch && !last.resolving && Array.isArray(last.pending));
+  }
+
   async open(job) {
     const { version, last } = this.store.control(q => ({ version: q.versions.get(job.id), last: q.gitState(job.id) }));
     ensure(version?.state === 'editing', '该任务缺少有效的独立工作区');
-    const { task, git, discovered } = await work('startPhase', { job, version, last });
+    const sync = job.manualSync || (job.dynamic && version.task && last && last.phase !== job.phase &&
+      !version.repair && !version.parent && !version.operation && !version.files.length);
+    let result;
+    try {
+      result = await work(sync ? 'syncPhase' : 'startPhase', { job, version, last,
+        force: !!job.manualSync, resolve: !!job.resolveSync });
+    } catch (error) {
+      if (sync) this.store.control((q, tx) => {
+        const current = q.job(job.id);
+        if (current.status !== 'starting' || current.phase !== job.phase ||
+            q.versions.get(job.id)?.updated !== version.updated) return;
+        q.releaseSyncReservations(current, job.syncGrant, tx.now, error.verifiedClean);
+        const restored = error.restored;
+        const pending = restored?.head === version.task.head ? restored.pending : last.pending;
+        q.saveGit(job.id, { ...last, pending, syncConflict: error.syncConflict });
+        const backup = restored?.backup || error.backup;
+        if (backup) q.log(job.id, 'status', '工作区同步备份：' + backup, tx.now);
+      });
+      throw error;
+    }
+    const { task, git, discovered, backup, merged } = result;
     if (job.recoverAsset && !discovered.includes(job.recoverAsset)) {
       refuse('任务目录改动与上阶段记录不符，已保留现场');
     }
     this.store.control((q, tx) => {
+      const current = q.job(job.id);
+      ensure(current.status === 'starting' && current.phase === job.phase, '任务状态已变化，请刷新');
       reserveDiscovered(q, tx, job, discovered);
-      q.versions.edit(version, 'editing', { task }, tx.now);
+      const updated = q.versions.edit(version, 'editing', { task }, tx.now);
+      if (job.syncGrant) q.saveGrant({ ...job.syncGrant, updated: updated.updated, opened: true });
       q.saveGit(job.id, git);
+      if (job.manualSync) {
+        // Resuming has no acquisition receipt. Old reservations are still
+        // owned until the next completed phase or an explicit handoff.
+        q.log(job.id, 'status', job.resolveSync ? '已载入冲突副本，原会话仅可协调指定文本' : '工作区同步核验通过，继续原会话', tx.now);
+      }
+      if (backup) q.log(job.id, 'status', '工作区同步备份：' + backup, tx.now);
+      if (merged?.length) q.log(job.id, 'status', (git.resolving ? '待原会话协调：' : '已三方合并文本文件：') +
+        (git.resolving || merged).join('、'), tx.now);
       if (!version.task) q.log(job.id, 'status', '独立工作区 ' + task.path + ' · ' + task.head, tx.now);
       else if (version.task.head !== task.head) {
         q.log(job.id, 'status', `任务工作区已同步至 ${task.head}，保留 ${git.pending.length} 个未提交改动`, tx.now);
@@ -269,6 +339,7 @@ export class Workshop {
       this.checkAdvances();
       this.autoIntegrate();
       this.cleanAccepted();
+      recycleNext(this);
       return;
     }
     this.planning = true;
@@ -344,6 +415,8 @@ export class Workshop {
     let plan;
     try {
       plan = await work('plan', { ...v, id: v.job });
+      if (v.operation) ensure(plan.target === v.task.base && plan.candidate === v.tip && !plan.conflicts.length,
+        '主线已变化，请撤回本次交付并重新预览撤销或恢复');
     } catch (error) {
       this.store.control((q, tx) => {
         if (q.versions.get(v.job)?.updated !== v.updated) return;
@@ -384,11 +457,11 @@ export class Workshop {
         ORDER BY state='passed' DESC,updated,job`).all();
       for (const { job } of ready) {
         const v = q.versions.get(job);
-        if (v.manualOnly || v.interrupted || (v.retryAt ? v.retryAt > tx.now : v.reason) || !this.automatic(v.cwd) ||
+        if (v.operation || v.manualOnly || v.interrupted || (v.retryAt ? v.retryAt > tx.now : v.reason) || !this.automatic(v.cwd) ||
             this.active(v.project) || !canUseChannel(q, v.project, { stopped: this.center.stopped })) continue;
         const config = q.settings(v.project);
         if (!config?.isolated || config.cwd !== v.cwd || q.versions.mode(v.project) !== v.space) continue;
-        if (v.state === 'passed') return beginPublish(q, tx, v);
+        if (v.state === 'passed') return beginPublish(q, tx, v, true);
         return q.versions.edit(v, 'loading', { reason: '' }, tx.now);
       }
     });
@@ -418,8 +491,9 @@ export class Workshop {
     const items = rows.map(v => {
       const t = lookup.get(v.job);
       return { job: v.job, ticket: v.ticket, title: t.title, state: v.state, updated: v.updated,
-        awaitingAcceptance: t.status === 'review' && t.agent === agent(t) && v.state === 'merged',
-        manualOnly: !!v.manualOnly,
+        awaitingAcceptance: t.status === 'review' && t.agent === agent(t) && v.state === 'merged' && !v.buildPending,
+        canRetryBuild: !!v.buildPending && this.building !== v.job,
+        manualOnly: !!(v.operation || v.manualOnly), operation: v.operation, pinned: v.pinned,
         revision: t.revision, task: v.task, tip: v.tip, files: v.files, plan: v.plan,
         mainBuild: this.building === v.job ? { state: 'running' } : v.mainBuild,
         verifyPath: v.verifyPath, evidence: v.evidence, reason: v.state === 'canceled'
@@ -429,7 +503,7 @@ export class Workshop {
         repairOf: v.repair?.ticket, interrupted: !!v.interrupted, merged: v.merged };
     });
     const lane = q.versions.lane();
-    return { items, locks: locks(q, project), hasValidator: this.validators.has(key(config.cwd)),
+    return { items, historyEnabled: true, locks: locks(q, project), hasValidator: this.validators.has(key(config.cwd)),
       automatic: this.automatic(config.cwd),
       lane: lane && { project: lane.project, job: lane.job, ticket: lane.ticket },
       directory: area(config.cwd, q.versions.mode(project)) };
@@ -438,7 +512,7 @@ export class Workshop {
   command(path, body) {
     const action = path.slice(versionPath.length);
     const result = this.perform(action, body);
-    if (['pulse', 'list', 'scan', 'tree', 'open', 'diff'].includes(action)) return this.track(result);
+    if (['pulse', 'list', 'scan', 'tree', 'open', 'diff', 'history', 'history-preview'].includes(action)) return this.track(result);
     return this.track(result.finally(() => {
       if (!this.center.closing) this.center.pump();
     }));
@@ -453,6 +527,11 @@ export class Workshop {
       return config.cwd;
     });
     if (action === 'list') return this.store.control((q, tx) => this.dashboard(q, tx, project));
+    if (action === 'retry-build') return this.retryBuild(body, cwd);
+    if (action === 'history') return this.store.control(q => history(this, q, project, cwd));
+    if (action === 'pin' || action === 'recycle-retry')
+      return this.store.control((q, tx) => pinOrRetry(this, q, tx, action, body));
+    if (action === 'history-preview' || action === 'history-apply') return reverseDelivery(this, action, body);
     if (action === 'pulse') return { total: (await this.local.scan(cwd)).total };
     if (action === 'scan') return this.local.scan(cwd, body.force === true);
     if (action === 'tree') return work('folderFiles', { cwd, path: body.path, offset: body.offset });
@@ -460,8 +539,9 @@ export class Workshop {
     if (action === 'retire') {
       const v = this.store.control((q, tx) => {
         const row = checkVersion(q, tx, body);
+        ensure(!row.pinned, '该工作区已设为永久保留，请先取消保留');
         ensure(!this.cleaning || this.cleaning.task.path !== row.task?.path, '正在清理该工作区的编译缓存，请稍后再回收');
-        ensure(!this.active(project) && row.cwd === cwd && !q.versions.lane() && !row.retiredAt &&
+        ensure(!this.active(project) && row.cwd === cwd && !q.versions.lane() && !row.retiredAt && !row.buildPending &&
           ['merged', 'abandoned', 'canceled', 'empty'].includes(row.state) &&
           row.task && !q.versions.attached(row.task.path), '任务目录仍在使用、已经回收或正在验证');
         ensure(body.confirm === (row.tip || row.task.head), '请核对待回收的任务版本');
@@ -521,6 +601,14 @@ export class Workshop {
         this.store.control(q => { q.fileWrites.delete(project); });
       }
     }
+    // A crash between Git fast-forward and the SQLite receipt can leave a
+    // published delivery at "passed". Never discard an applied candidate.
+    if (action === 'withdraw' || action === 'retry') {
+      const version = this.store.control((q, tx) => checkVersion(q, tx, body));
+      if ((version.operation || (version.state === 'passed' && version.interrupted)) && version.task && version.tip)
+        await work('checkUnpublished', version);
+    }
+    let actor, note;
     const v = this.store.control((q, tx) => {
       const current = checkVersion(q, tx, body);
       ensure(current.cwd === cwd && !this.active(project), '工程正在写入，请稍后重试');
@@ -537,7 +625,7 @@ export class Workshop {
           return;
         }
         case 'withdraw': {
-          requireState('returned', 'ready', 'blocked', 'waiting', 'passed', 'fixing');
+          requireState('returned', 'ready', 'blocked', 'waiting', 'passed', 'fixing', ...(current.operation ? ['attention'] : []));
           ensure(!current.repair, '合并需求请退回修改，或由制作人撤回原交付');
           ensure(body.confirm === current.tip, '撤回前请核对提交号');
           const actor = text(body.actor, 64);
@@ -549,15 +637,19 @@ export class Workshop {
             q.versions.keep(current.repairTicket, []);
             tx.cancelRepair(current.repairTicket, actor);
           }
-          if (current.state !== 'returned') tx.reopen(current.ticket, actor, '已撤回待合入版本，保留任务分支，下次从主线开始。');
+          if (current.operation) {
+            q.db.prepare('DELETE FROM history_drafts WHERE ticket=?').run(current.ticket);
+            tx.cancelOperation(current.ticket, actor, '已撤回本次操作，未修改主线。');
+          } else if (current.state !== 'returned') tx.reopen(current.ticket, actor, '已撤回待合入版本，保留任务分支，下次从主线开始。');
           q.versions.keep(current.ticket, []);
-          update('abandoned', { reason: '已撤回，保留工作区和任务分支' });
+          update('abandoned', { reason: current.task ? '已撤回，保留工作区和任务分支' : '已撤回未完成的操作，请核对本地目录' });
           receipt(q, tx, current, '制作人撤回待合入交付，释放资产占用');
           return;
         }
         case 'retry':
           requireState('ready', 'blocked', 'passed', 'attention');
-          update('waiting', { plan: null, evidence: null, reason: '', verifyPath: null, manualOnly: false,
+          ensure(!current.operation || current.task, '上次操作中断，请撤回后重新预览');
+          update('waiting', { plan: null, evidence: null, reason: '', verifyPath: null, interrupted: false, manualOnly: !!current.operation,
             gitAttempts: 0, retryAt: null, gitBlocked: false, scopeReview: null });
           return;
         case 'load':
@@ -575,22 +667,22 @@ export class Workshop {
           ensure(body.candidate === current.plan.candidate, '请确认实际验证的候选版本');
           if (action === 'check') ensure(this.validators.has(key(cwd)), '请先配置本机验证程序');
           else {
-            if (action === 'fail' || body.note) text(body.note, 6000);
-            text(body.actor, 64);
+            note = action === 'pass' && !body.note ? '已手动确认候选版本。' : text(body.note, 6000);
+            actor = text(body.actor, 64);
           }
           return update('checking', { reason: '' });
         case 'publish':
           requireState('passed');
           ensure(body.candidate === current.plan.candidate && current.evidence, '请核对即将合入的准确版本');
-          text(body.actor, 64);
+          actor = text(body.actor, 64);
           return beginPublish(q, tx, current);
         default: ensure(false, '没有此版本操作', 404);
       }
     });
     if (!v) return { ok: true };
     if (action === 'load') return this.load(v, false);
-    if (action === 'publish') return this.publish(v, text(body.actor, 64));
-    return this.check(v, action, body);
+    if (action === 'publish') return this.publish(v, actor);
+    return this.check(v, action, { actor, note });
   }
 
   async load(v, automatic) {
@@ -616,28 +708,28 @@ export class Workshop {
     return { path, candidate: v.plan.candidate };
   }
 
-  async check(v, action, body, automatic = false) {
+  async check(v, action, manual, automatic = false) {
     const auto = action === 'check';
     const structural = action === 'checkout';
-    const actor = structural ? 'QuestBoard' : auto ? '本机验证程序' : text(body.actor, 64);
+    const actor = structural ? 'QuestBoard' : auto ? '本机验证程序' : manual.actor;
     let result;
     try {
       await work('confirmVerification', v);
       if (structural) {
-        result = { code: 0, note: '已载入验证区并核对工作目录、候选提交和目标分支。未运行额外的编译或实机测试。' };
+        result = { code: 0, note: '已核对候选基准、交付范围、冲突标记和验证工作区。未运行额外的编译或实机测试。' };
       } else if (auto) {
         result = await validateBuild(this.validators.get(key(v.cwd)), v);
       } else {
-        result = { code: action === 'pass' ? 0 : 42,
-          note: action === 'pass' && !body.note ? '已手动确认候选版本。' : text(body.note, 6000) };
+        result = { code: action === 'pass' ? 0 : 42, note: manual.note };
       }
       if (auto) await work('confirmVerification', v);
     } catch (error) {
       this.store.control((q, tx) => {
         if (automatic && recoverGit(q, tx, v, error)) return;
         const reason = failureReason(v, error);
-        const blocked = structural || (automatic && !!error.recovery);
-        q.versions.edit(v, blocked ? 'blocked' : 'testing', { reason, gitBlocked: blocked && !!error.recovery }, tx.now);
+        const blocked = structural || !!error.validatorStopped || (automatic && !!error.recovery);
+        q.versions.edit(v, blocked ? 'blocked' : 'testing', { reason, gitBlocked: blocked && !!error.recovery,
+          interrupted: !!error.validatorUncertain }, tx.now);
         receipt(q, tx, v, reason);
       });
       throw error;
@@ -647,8 +739,11 @@ export class Workshop {
       const evidence = { actor, note, candidate: v.plan.candidate, target: v.plan.target, time: tx.now, code,
         method: structural ? 'checkout' : auto ? 'validator' : 'manual' };
       if (code === 0) {
-        q.versions.edit(v, 'passed', { evidence, reason: '', manualOnly: false }, tx.now);
+        q.versions.edit(v, 'passed', { evidence, reason: '', manualOnly: !!v.operation }, tx.now);
         receipt(q, tx, v, actor + ' 确认通过 ' + v.plan.candidate + ' · 主线 ' + v.plan.target + '\n' + note);
+      } else if (code === 42 && v.operation) {
+        q.versions.edit(v, 'blocked', { evidence, reason: '验证失败，请核对后重试或撤回。\n' + note }, tx.now);
+        receipt(q, tx, v, note);
       } else if (code === 42) {
         const next = requestRepair(q, tx, v, v.plan, note);
         receipt(q, tx, v, next.reason + '\n' + note);
@@ -659,22 +754,66 @@ export class Workshop {
     });
   }
 
+  async runBuild(v, commit, retry = false) {
+    const builder = this.builders.get(key(v.cwd));
+    const pending = this.store.control(q => [...new Set(pendingBuilds(q, v).map(row => row.merged))]);
+    this.building = v.job;
+    try {
+      const result = await work('buildMain', { cwd: v.cwd, ticket: v.ticket, commit,
+        branch: v.task.targetBranch, builder, pending, retry });
+      if (result || (!retry && (!builder || v.engineProfile !== 'unreal'))) return result;
+    } catch { /* A worker failure is not permission to publish again. */ }
+    finally { this.building = undefined; }
+    return { state: 'failed', commit, time: Date.now(), message: '无法确认主工程编译结果，请检查主线和编译日志' };
+  }
+
+  async retryBuild(body, cwd) {
+    const actor = text(body.actor, 64);
+    const v = this.store.control((q, tx) => {
+      const row = checkVersion(q, tx, body);
+      ensure(row.cwd === cwd && row.space === q.versions.mode(row.project) &&
+        row.state === 'merged' && row.buildPending, '没有需要重试的主工程编译');
+      ensure(this.builders.has(key(cwd)), '请先恢复主工程自动编译配置');
+      ensure(!this.active(row.project) && canUseChannel(q, row.project, { publishing: true }),
+        '请等待工程写入、验证或 UE 通道释放');
+      // Reuse the publisher's exclusion rules. The persisted failure remains
+      // outstanding if the process stops before a success receipt is saved.
+      q.versions.buildLane = { ...row, channelRoots: q.settings(row.project).channelRoots };
+      q.fileWrites.add(row.project);
+      return row;
+    });
+    this.writing.add(v.project);
+    try {
+      const mainBuild = await this.runBuild(v, v.merged, true);
+      this.store.control((q, tx) => {
+        if (mainBuild.state === 'succeeded') {
+          ensure(mainBuild.covered?.includes(v.merged), '编译结果不包含待确认的合入版本');
+          completeBuilds(q, tx, v, mainBuild);
+        } else {
+          q.versions.edit(v, 'merged', { mainBuild }, tx.now);
+        }
+        receipt(q, tx, v, actor + ' 重试主工程编译 · ' + mainBuild.message, false);
+      });
+      return { mainBuild };
+    } finally {
+      this.writing.delete(v.project);
+      this.store.control(q => {
+        q.fileWrites.delete(v.project);
+        q.versions.buildLane = undefined;
+      });
+      this.local.invalidate(cwd);
+    }
+  }
+
   async publish(v, actor, automatic = false) {
     let commit;
     this.writing.add(v.project);
+    if (v.operation) this.store.control(q => q.fileWrites.add(v.project));
     try {
       commit = await work('publish', v);
-      let mainBuild;
-      if (needsMainBuild(v)) {
-        this.building = v.job;
-        try {
-          mainBuild = await work('buildMain', { cwd: v.cwd, ticket: v.ticket, commit,
-            branch: v.task.targetBranch, builder: this.builders.get(key(v.cwd)) });
-        } catch {
-          mainBuild = { state: 'failed', commit, time: Date.now(), message: '无法确认主工程编译结果，请检查主线和编译日志' };
-        } finally { this.building = undefined; }
-      }
+      const mainBuild = needsMainBuild(v) ? await this.runBuild(v, commit) : undefined;
       this.store.control((q, tx) => {
+        completeBuilds(q, tx, v, mainBuild);
         const rows = [v];
         if (v.repair) rows.push(q.versions.repairSource(v.ticket));
         for (const row of rows) {
@@ -687,24 +826,27 @@ export class Workshop {
             // the private conflict-marker commit the repair started from.
             originalPlan: row.plan, plan: { ...v.plan, tip: row.tip, resolution: undefined },
           };
-          q.versions.edit(row, 'merged', { ...resolved, merged: commit, mergedBy: actor, reason: '', interrupted: false,
+          const buildPending = !!row.slotOwner && mainBuild?.state === 'failed' && this.builders.has(key(v.cwd));
+          q.versions.edit(row, 'merged', { ...resolved, merged: commit, mergedBy: actor, buildPending, reason: '', interrupted: false,
             evidence: v.evidence, mainBuild }, tx.now);
           q.versions.keep(row.ticket, []);
           receipt(q, tx, row, message);
           if (mainBuild) receipt(q, tx, row, mainBuild.message, false);
         }
+        if (v.operation) recordOperation(q, tx, v, actor, commit);
         retarget(q, tx, v.project, commit);
       });
     } catch (error) {
       this.store.control((q, tx) => {
         if (!commit && automatic && recoverGit(q, tx, v, error)) return;
         const reason = commit ? 'Git 已合入，请重试合入以同步记录 ' + commit : failureReason(v, error);
-        q.versions.edit(v, 'passed', { reason, manualOnly: true }, tx.now);
+        q.versions.edit(v, 'passed', { reason, manualOnly: true, interrupted: !!commit || !!v.interrupted }, tx.now);
         receipt(q, tx, v, reason);
       });
       throw error;
     } finally {
       this.local.invalidate(v.cwd);
+      if (v.operation) this.store.control(q => q.fileWrites.delete(v.project));
       this.writing.delete(v.project);
     }
     return { commit };

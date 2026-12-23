@@ -1,6 +1,9 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { agyFailure, classify } from './acp-errors.mjs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { basename, isAbsolute, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { scopes } from '../dispatch/resources.mjs';
 import { toolBridge } from './bridge.mjs';
 import { spawnLines } from './process.mjs';
@@ -39,12 +42,33 @@ export function acpAdapter({ name, command, args = [], mcpOnly, resume = false, 
     throw new Error('Invalid ACP configuration. Use an absolute executable path.');
   }
   const launch = { command, args: [...args] };
+  const agy = /(?:^|[\\/])agy(?:\.exe)?$/i.test(command);
+  const chatSupport = agy && {
+    resourceLinks: true,
+    async catalog() {
+      const { stdout } = await promisify(execFile)(command, ['models'], {
+        windowsHide: true, cwd: import.meta.dirname, timeout: 30000,
+      });
+      const models = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const [id, name] = line.split('\t');
+        if (id && name) models.push({ id, name });
+      }
+      return { models };
+    },
+  };
   return {
-    name, limit, resume, tools: true, nativeTools: true,
+    name, limit, resume, chat: chatSupport, tools: true, nativeTools: true,
     phases: false, steer: false, interrupt: true, images: true, extraRoots: true,
-    create({ cwd, tools, model, effort, fetched }) {
+    create({ cwd, tools, model, effort, fetched, mcpPort, chat }) {
+      if (chat) {
+        if (!agy || effort) throw fault('该 ACP 配置不支持对话');
+        const args = ['acp', '--disable-telemetry', '--sandbox', '--include-default-customizations=false'];
+        if (chat.attachments) args.push('--add-dir', chat.attachments);
+        return resilient({ command, args, chat, model }, cwd, tools, resume);
+      }
       if (model || effort) throw fault('ACP 仅支持平台默认模型和思考深度');
-      return resilient(launch, cwd, tools, resume, fetched);
+      return resilient({ ...launch, mcpPort }, cwd, tools, resume, fetched);
     },
   };
 }
@@ -55,7 +79,7 @@ function resilient(launch, cwd, tools, resume, fetched) {
   const stop = new AbortController();
   let current, session, options, attempts = 0, started = false;
   async function connect() {
-    current = driver(launch, cwd, tools, resume, fetched);
+    current = acpDriver(launch, cwd, tools, resume, fetched);
     session = undefined;
     session = options.id ? await current.resume(options) : await current.open(options);
   }
@@ -80,7 +104,7 @@ function resilient(launch, cwd, tools, resume, fetched) {
     options.id = session.id;
     return { id: session.id, run, interrupt };
   }
-  async function run(text, emit) {
+  async function run(text, emit, images, refs) {
     if (started) throw fault();
     started = true;
     try {
@@ -89,7 +113,7 @@ function resilient(launch, cwd, tools, resume, fetched) {
         try {
           if (reconnect) await connect();
           if (stop.signal.aborted) break;
-          return await session.run(text, emit);
+          return await session.run(text, emit, images, refs);
         } catch (error) {
           await retry(error, emit);
           reconnect = true;
@@ -111,12 +135,11 @@ function resilient(launch, cwd, tools, resume, fetched) {
   };
 }
 
-// One stdio process and one ticket-scoped bridge per turn. With this lifecycle
-// at most one outbound request is pending, even when the agent calls us back.
-function driver(launch, cwd, tools, resume, fetched) {
+// One stdio process per turn, with at most one outbound request pending.
+export function acpDriver(launch, cwd, tools, resume, fetched) {
   let transport, bridge, pending, closed, failed, sessionId, lastMessage, roots, network;
   let sequence = 0, cancelled = false, started = false, answer = '';
-  let activity = false, agy = false, diagnostic, spawned;
+  let activity = false, agy = false, diagnostic, spawned, stream;
   function issue(reason) {
     const error = fault(reason.message);
     error.retryable = reason.transient && !activity && !cancelled && !fetched?.();
@@ -137,7 +160,7 @@ function driver(launch, cwd, tools, resume, fetched) {
   }
 
   async function request(method, params) {
-    if (pending || failed || closed) throw failed || fault();
+    if (pending) throw fault();
     const id = ++sequence;
     send({ id, method, params });
     pending = { method, id, ...Promise.withResolvers() };
@@ -171,7 +194,7 @@ function driver(launch, cwd, tools, resume, fetched) {
   function initialRead(call) {
     const input = call.rawInput;
     return call.kind === 'execute' && call.name === 'call_mcp_tool' && input?.ServerName === 'questboard' &&
-      (input.ToolName === 'questboard_read' || input.ToolName === 'questboard_guide') &&
+      (launch.chat || input.ToolName === 'questboard_read' || input.ToolName === 'questboard_guide') &&
       tools.some(tool => tool.name === input.ToolName);
   }
 
@@ -180,7 +203,7 @@ function driver(launch, cwd, tools, resume, fetched) {
     const info = describe(params.toolCall);
     if (!info || info.blocked || !(kinds.has(info.kind) || (info.kind === 'fetch' && network)) ||
         ![...info.paths].every(path => within(roots, path))) return denied;
-    if (fetched?.() !== true && (info.paths.size || !initialRead(params.toolCall))) return denied;
+    if ((launch.chat || fetched?.() !== true) && (info.paths.size || !initialRead(params.toolCall))) return denied;
     const choices = params.options.filter(option => option?.kind === 'allow_once');
     const optionId = choices[0]?.optionId;
     if (choices.length !== 1 || !validId(optionId) ||
@@ -193,13 +216,17 @@ function driver(launch, cwd, tools, resume, fetched) {
     if (!active() || id !== sessionId) return;
     if (['tool_call', 'tool_call_update', 'agent_message_chunk', 'agent_thought_chunk', 'plan'].includes(update?.sessionUpdate)) activity = true;
     if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') describe(update);
-    if (update?.sessionUpdate === 'tool_call') answer = '';
+    if (update?.sessionUpdate === 'tool_call') {
+      answer = '';
+      if (update.kind === 'read' || update.kind === 'search') stream?.('tool', update.kind);
+    }
     if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return;
     const { text } = update.content;
     if (update.messageId && update.messageId !== lastMessage) answer = '';
     lastMessage = update.messageId;
     if (typeof text !== 'string' || answer.length + text.length > 1024 * 1024) return fail();
     answer += text;
+    stream?.('delta', text);
   }
 
   function onLine(message) {
@@ -238,6 +265,7 @@ function driver(launch, cwd, tools, resume, fetched) {
       throw fault('ACP 会话或工作区与授权不一致');
     }
     roots = [cwd, ...grantedRoots];
+    if (launch.chat?.attachments) roots.push(launch.chat.attachments);
     network = options.permissions?.network === true;
     spawned = Date.now();
     transport = spawnLines({ ...launch, cwd, onLine,
@@ -254,10 +282,10 @@ function driver(launch, cwd, tools, resume, fetched) {
     if (resume && hello.agentCapabilities?.loadSession !== true) throw fault('ACP 代理不支持恢复会话');
 
     if (failed || closed) throw failed || fault();
-    bridge = toolBridge(tools, active);
+    bridge = toolBridge(tools, active, launch.chat ? launch.chat.instructions ?? '' : undefined);
     const { command, args, env } = await bridge;
-    const mcpServers = [{ name: 'questboard', command, args, env: Object.entries(env).map(([name, value]) => ({ name, value })) }];
-    const setup = { cwd, mcpServers };
+    const setup = { cwd, mcpServers: [{ name: 'questboard', command, args,
+      env: Object.entries(env).map(([name, value]) => ({ name, value })) }] };
     const support = hello.agentCapabilities?.sessionCapabilities?.additionalDirectories;
     // ACP v1 advertises this extension with an object. Always resend this
     // turn's complete list on load, even when an earlier grant was broader.
@@ -272,14 +300,28 @@ function driver(launch, cwd, tools, resume, fetched) {
         !reported.every(path => absolute(path) && setup.additionalDirectories?.some(root => !relative(root, path)))) {
       throw fault('ACP 会话或工作区与授权不一致');
     }
+    if (launch.chat) {
+      await request('session/set_mode', { sessionId, modeId: 'auto' });
+      if (launch.model) await request('session/set_model', { sessionId, modelId: launch.model });
+    }
     return { id: sessionId, run, interrupt };
   }
 
-  async function run(text, emit) {
+  async function run(text, emit, images = [], refs = []) {
     if (started || closed || failed) throw failed || fault();
     started = true;
     emit('start', '已收到执行开始事件');
-    const prompt = [{ type: 'text', text: instructions + text }];
+    const prompt = [{ type: 'text', text: launch.chat ? text : instructions + text }];
+    if (launch.chat) {
+      stream = emit;
+      for (const url of images) {
+        const [mimeType, data] = url.slice('data:'.length).split(';base64,');
+        prompt.push({ type: 'image', mimeType, data });
+      }
+      for (const path of refs) {
+        prompt.push({ type: 'resource_link', uri: pathToFileURL(path).href, name: basename(path) });
+      }
+    }
     const { stopReason } = await request('session/prompt', { sessionId, prompt });
     if (cancelled || stopReason === 'cancelled') return { status: 'interrupted' };
     if (stopReason !== 'end_turn') throw fault('ACP 代理未完成本轮执行');

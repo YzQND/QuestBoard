@@ -35,6 +35,13 @@
 - 仅供验收的截图放在已获授权、Git 忽略的目录（如 `Saved/QA`），无需列入 `files`。工程资产改动仍须列入 `files`。旧服务没有 `grant.maxReviewImages` 时，在 `verification` 保留图片路径。
 - 完成后用 `review` 交发起人验收。权限、资源、审批、安全警告等导致无法继续时停止并用 `blocked` 如实说明。结果和验证均不可为空。
 
+### 获得 `grant.mcpPort` 的独立 Unreal Engine 任务
+
+- 获得 UE 通道后，每轮重新读取 `grant.mcpPort` 和 `grant.mcpUrl`。本轮环境变量 `MCP_NATIVE_PORT` 和 `QB_MCP_PORT` 对应该端口。启动编辑器时传入本轮端口，启动后核对进程和实际加载的工作区。MCP 客户端只读取本工作区的令牌，连接本轮地址。禁止使用固定端口 `3000`、上轮连接或其他任务的编辑器。无法确认时停止操作并报告阻塞。
+- ProjectPT 的旧 Python 客户端固定连接 3000。请在 `grant.workspace.path` 下用工程 QA 的 Python 解释器执行 `python -I -B -X utf8 "<grant.uePython>" tools/qa/run.py smoke` 或 `python -I -B -X utf8 "<grant.uePython>" tools/ue_mcp.py --ping`，把占位符替换为本轮授权的实际路径。该入口只在本次进程适配旧客户端。不要直接使用固定端口的 QA.cmd、.mcp.json 或指向正式工程的启动脚本。
+- 当 `grant.buildSlot` 为 `questboard_build_slot` 时，编译前调用 `questboard_build_slot({"action":"acquire"})`。只有收到 `acquired:true` 才能开始编译，收到 `acquired:false` 时稍后重试。无论构建成功或失败，等编译和子进程全部退出后调用 `questboard_build_slot({"action":"release"})` 释放名额。旧 Codex 会话若收到 `grant.buildSlot: "reserved"`，本轮已独占编译名额，阶段结束时自动释放。
+- 退出本轮启动的编辑器和子进程后再释放 UE 通道。独立工作树可以并行使用不同的 UE 通道，整工程独占、共用普通附加可写目录、手动接单或未识别引擎时仍需互斥。
+
 ### 仅在 `grant.workspace.isolated` 为真时
 
 - 每轮先调用 `questboard_read({})`，核对 `grant.workspace` 的 `path`、`base`、`branch`。只在本轮 `path` 内修改、构建和验证。旧会话和文档中的绝对路径只作参考。禁止操作其他工作树、直接提交、切换分支或自行合入。
@@ -42,6 +49,8 @@
 - 已知的二进制资产请提前按具体路径申请。工具在已授权目录内生成或修改其他二进制文件时，平台会核对主线和占用情况，安全时自动补齐文件锁。写入地图或 UE 包仍须先取得 UE 通道。
 - 若有 `refreshedFrom`，按新基准重新读取相关文件，禁止用旧副本覆盖。跨阶段未提交的改动仍须列入本次 `files`。已在前一轮提交的文件，本轮没改就不用重复列出。
 - 已修改的二进制资产会跨阶段保留锁。退出编辑器后转离线制作时，申请 `ue:false`，只列下一阶段要写的文件和目录。不要为了保留锁重复列出 `.umap` 或 `.uasset`，列出即占用 UE 通道。需要再次写入时再申请。
+- 修改代码优先申请具体文件。重叠目录会暂时互斥。遇到资产循环等待被退回只读阶段时，先核对 `grant.git.pending`，缩小下一轮申请，已有成果独立满足需求时可直接交付。无法拆分时报告 `blocked`，不要重复申请或丢弃已有改动。
+- 收到协调工作区冲突的说明时，只处理列出的冲突文本，保留双方需要的改动并清除冲突标记。合并需求先申请具体冲突文件，必要时可申请父交付锁定的资产。仍要遵守本阶段路径和编辑器授权。
 - 若存在 `grant.workspace.repair`，这是合并需求。先按 `sources` 中的编号调用 `questboard_source({"ticket":编号})` 核对双方交付。对照 `base`、`target`、`incoming` 和起点 `seed` 的 Git 差异，核查同名新增、删除与修改、冲突标记和人工提交。保留双方验收目标，说明取舍及实测结果。不要修改测试来掩盖失败。目标互斥、二进制冲突或无法验证时用 `blocked` 交给制作人。
 - 交付前完成验证并退出本任务启动的编辑器、游戏和后台进程。平台负责提交任务分支、组合、检查和合入正式分支。合入后需求仍由制作人验收。
 

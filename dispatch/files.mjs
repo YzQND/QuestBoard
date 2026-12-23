@@ -109,8 +109,9 @@ export function viewDiff({ cwd, path, job, resolution }) {
     return { diff: data.slice(0, 90000).split(/\r?\n/).map(line => '+' + line).join('\n').slice(0, 100000),
       notice: data.length > 90000 ? '新文件预览已截断' : '新增文件' };
   }
-  if (resolution && !job?.repair?.seed) refuse('找不到合并修复的起始版本');
-  const args = resolution ? [job.repair.seed, job.tip] :
+  const seed = job?.repair?.seed ?? job?.operation?.resolve?.head;
+  if (resolution && !seed) refuse('找不到合并修复的起始版本');
+  const args = resolution ? [seed, job.tip] :
     job ? [job.plan?.target ?? job.task.base, job.plan?.candidate ?? job.tip] : ['HEAD'];
   const text = git(['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', ...args, '--', path]);
   return { diff: text.slice(0, 100000), notice: text.length > 100000 ? '仅显示前 10 万字符' : '' };

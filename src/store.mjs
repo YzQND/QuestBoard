@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { ChatHistory } from './chat-history.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { managed } from '../dispatch/versions.mjs';
 import { Queue, reserved, agent } from '../dispatch/queue.mjs';
 import { engineProfile } from '../dispatch/engines.mjs';
 import { key } from '../dispatch/resources.mjs';
+import { runtimePath } from '../dispatch/paths.mjs';
 
 const LEASE = 60 * 60 * 1000;
 const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
@@ -47,7 +49,7 @@ function providerId(id = '') {
   return id;
 }
 
-function brief(body, existing = {}) {
+export function brief(body, existing = {}) {
   const values = { category: '其他', priority: 'P2', ...existing, ...body };
   return [
     field(values.title, '标题', 160),
@@ -63,6 +65,8 @@ function brief(body, existing = {}) {
 const TICKET = `
   SELECT t.id, project, t.provider, title, description, acceptance, category, priority, status,
          creator, agent, leaseUntil, createdAt, updatedAt, result, verification, revision,
+         (SELECT json_object('chat',chat,'turn',turn,'suggested',json(suggested))
+          FROM chat_links JOIN chat_turns ON turn=chat_turns.id WHERE ticket=t.id) AS origin,
          (SELECT lang FROM project_setup WHERE ticket=t.id) AS setupLang,
          CASE WHEN t.status='open' THEN (${managed('t.id')}) END AS manualBlocked,
          CASE WHEN t.status='review' THEN (${managed('t.id')}) END AS pendingIntegration,
@@ -81,8 +85,8 @@ const EVENTS = `
             FROM images WHERE ticket=e.ticket AND event=e.id) AS images
   FROM events e WHERE ticket=? ORDER BY e.id`;
 
-function withImages({ manualBlocked, pendingIntegration, setupLang, ...row }) {
-  return { ...row, ...(setupLang ? { kind: 'setup', lang: setupLang } : {}),
+function withImages({ manualBlocked, pendingIntegration, setupLang, origin, ...row }) {
+  return { ...row, ...(origin && { origin: JSON.parse(origin) }), ...(setupLang ? { kind: 'setup', lang: setupLang } : {}),
     ...(manualBlocked ? { manualBlocked: true } : {}),
     ...(pendingIntegration != null ? { pendingIntegration: !!pendingIntegration } : {}),
     images: JSON.parse(row.images) };
@@ -132,6 +136,7 @@ export class Store {
       this.#db.exec("ALTER TABLE tickets ADD COLUMN provider TEXT NOT NULL DEFAULT ''");
     }
     this.#queue = new Queue(this.#db);
+    this.chats = new ChatHistory(this.#db);
   }
 
   close() {
@@ -218,7 +223,7 @@ export class Store {
       const { id } = this.#newProject(name);
       if (settings) {
         const roots = this.#sql('SELECT cwd FROM dispatch_settings').all();
-        requireThat(!roots.some(row => key(row.cwd) === key(settings.cwd)), '该目录已经绑定到其他项目', 409);
+        requireThat(!roots.some(row => key(runtimePath(row.cwd)) === key(settings.cwd)), '该目录已经绑定到其他项目', 409);
         this.#queue.save(id, settings);
       } else if (engine) this.#queue.saveEngine(id, engine);
       let ticket = null;
@@ -267,14 +272,20 @@ export class Store {
   #detail(id) {
     const row = this.#sql(TICKET + ' AND t.id=?').get(id);
     requireThat(row, '找不到需求', 404);
-    const v = this.#queue.versions.latest(id);
+    const v = this.#queue.versions.latest(id) ?? this.#queue.versions.failedBuild(id);
     const repair = this.#queue.versions.repairSource(id);
     const events = this.#sql(EVENTS).all(id).map(withImages);
     const reopen = events.findLast(e => e.action === 'reopen');
     const settings = this.#queue.settings(row.project);
+    const history = settings?.isolated && this.#sql(`SELECT 1 FROM versions WHERE ticket=? AND state='merged'
+      AND json_extract(data,'$.space')=? LIMIT 1`).get(row.id, this.#queue.versions.mode(row.project));
     const engine = settings?.engine ?? this.#queue.engine(row.project);
     return { ...withImages(row), engine, engineProfile: settings?.engineProfile ?? engineProfile(engine), events, ...(reopen ? { reopenImages: reopen.images } : {}),
-      ...(v || repair ? { version: { job: v?.job, state: v?.state, source: repair?.ticket, repairTicket: v?.repairTicket } } : {}) };
+      ...(history ? { hasHistory: true } : {}),
+      ...(row.status === 'open' && this.#queue.versions.historyDraft(row.id) ? { historyDraft: true } : {}),
+      ...(v || repair ? { version: { job: v?.job, state: v?.state, source: repair?.ticket, repairTicket: v?.repairTicket,
+        ...(v?.state === 'merged' ? { buildPending: true } : {}),
+        ...(v?.operation ? { operation: v.operation } : {}) } } : {}) };
   }
 
   get(id) {
@@ -288,6 +299,15 @@ export class Store {
       now, project: id => this.#project(id),
       detail: id => this.#detail(idOf(id)),
       create: body => this.#create(body, now),
+      historyNote: (id, actor, message) => {
+        this.#update(id, now);
+        this.#record(id, now, actor, 'comment', message);
+      },
+      cancelOperation: (id, actor, message) => {
+        requireThat(this.#detail(id).status === 'review', '交付状态已改变', 409);
+        this.#update(id, now, "status='done',result=?", message);
+        this.#record(id, now, actor, 'comment', message);
+      },
       noteCommit: (id, actor, commit, message) => {
         this.#update(id, now);
         this.#record(id, now, actor, 'comment', '人工提交 ' + commit + '\n' + message);
@@ -436,6 +456,7 @@ export class Store {
       const text = field(body.text, '内容', 20000, ['progress', 'submit', 'reopen'].includes(action));
       const verification = action === 'submit' ? field(body.verification, '验证结果', 20000, false) : '';
       const images = body.images ?? [];
+      if (action === 'reopen') requireThat(!this.#queue.recycling?.has(id), '正在回收工作区，请稍后重新打开', 409);
       this.#queue.versions.guard(id, action, now);
       switch (action) {
         case 'delete':
@@ -450,7 +471,8 @@ export class Store {
             return { id, deleted: true };
           }
           if (body.provider === 'mcp' || (typeof body.provider === 'string' && body.provider.startsWith('mcp.'))) {
-            requireThat(!this.#queue.versions.latest(id) && !this.#queue.versions.repairSource(id),
+            requireThat(!this.#queue.versions.latest(id) && !this.#queue.versions.failedBuild(id) && !this.#queue.versions.repairSource(id) &&
+              !this.#queue.versions.historyDraft(id),
               '该需求有关联的独立工作区，请从工程与版本处理', 409);
           }
           requireThat(body.imageTarget === undefined ||

@@ -35,8 +35,53 @@
 .ac-meter b { font-size: 18px; font-variant-numeric: tabular-nums }
 .ac-meter small { font-size: 14px }
 .ac-meter div { grid-column: 1 / -1; display: flex; gap: 5px }
+.ac-meter .ac-dense { gap: 1px }
+.ac-meter .ac-over { color: #87510e }
 .ac-meter i { flex: 1; height: 5px; border-radius: 6px; background: #eceff6 }
 .ac-meter .ac-lit { background: var(--brand) }
+.ac-summary .ac-usage { grid-column: 1 / -1; gap: 6px 20px; margin: 16px 22px 0; font-size: 12px }
+.ac-usage b { color: var(--ink) }
+.ac-locks summary, #ac-prerequisites summary { cursor: pointer; color: var(--brand) }
+.ac-locks > div, .ac-conflicts, #ac-prerequisites > div {
+  max-height: 170px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  line-height: 1.8;
+  font-size: 13px;
+}
+.ac-locks > div { margin-top: 6px }
+.ac-locks[open] { flex-basis: 100% }
+.ac-conflicts { margin-bottom: 14px }
+.ac-slots {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 16px 22px 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  max-height: 150px;
+  overflow-y: auto;
+  font-size: 12px;
+  color: var(--sub);
+}
+.ac-slot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  white-space: nowrap;
+}
+button.ac-slot { color: var(--brand) }
+button.ac-slot:hover { background: var(--tint) }
+.ac-slot b { color: var(--ink); max-width: 13em; text-overflow: ellipsis; overflow: hidden; font-weight: 500 }
+.ac-slot .ac-tag { padding: 3px 6px; gap: 4px }
 .ac-alert, .ac-manual, .ac-approval, .ac-form p.ac-alert {
   font-size: 13px;
   margin: 12px 0 0;
@@ -84,7 +129,7 @@
 .ac-empty .avatar { width: 50px; height: 50px; margin-bottom: 20px; box-shadow: 0 6px 18px #6255e721 }
 .ac-empty p { color: var(--sub); margin: 12px 0 23px; line-height: 1.9 }
 .ac-detail { padding: 21px 24px; border-bottom: 1px solid #eff0f5 }
-.ac-detail button { text-align: left; font-size: 19px; white-space: normal; font-weight: 650; margin: 12px 0; justify-content: flex-start }
+.ac-detail > button { text-align: left; font-size: 19px; white-space: normal; font-weight: 650; margin: 12px 0; justify-content: flex-start }
 .ac-detail button:hover { color: var(--brand) }
 .ac-detail button .num { font-size: 17px; align-self: flex-start }
 .ac-detail button svg { color: var(--sub) }
@@ -101,6 +146,8 @@
 .ac-waiting .ac-resources { color: inherit }
 .ac-waiting .ac-resources > span + span { background: #ffe9c7 }
 .ac-waiting p { margin-top: 6px }
+.ac-detail .ac-dependencies { margin-top: 10px; gap: 6px 16px }
+.ac-dependencies .ac-waiting { margin: 0; line-height: 1.65 }
 #ac-info .ac-section { padding: 16px 24px 10px }
 #ac-info .ac-section svg { color: var(--brand) }
 #ac-events { min-height: 194px; max-height: max(270px, calc(100dvh - 574px)); padding: 9px 24px; overflow-y: auto }
@@ -121,6 +168,14 @@
 #ac-controls .ac-actions { justify-content: end }
 #ac-controls .ac-actions span { margin-right: auto; color: var(--sub); font-size: 13px }
 .ac-form p { font-size: 13px }
+.ac-limits { border-bottom: 1px solid var(--line); background: var(--surface) }
+.ac-limits .context { flex-wrap: wrap; margin-bottom: 12px }
+.ac-limits .context b { display: flex; align-items: center; gap: 7px; color: var(--ink); font-size: 14px }
+.ac-limits .context svg { color: var(--brand) }
+.ac-limits .fields label { margin-bottom: 0 }
+.ac-limits .ac-actions { justify-content: end; font-size: 13px; color: #087958 }
+.ac-limits .ac-actions button { color: var(--ink) }
+.ac-form[data-kind=ac-settings] p.ac-alert:not(:last-of-type) { margin-bottom: 14px }
 .ac-form select { text-overflow: ellipsis }
 .ac-form .actions, .ac-job > span:first-child { flex-wrap: wrap }
 .ac-form .actions button { max-width: 100%; min-height: 36px; height: auto; white-space: normal }
@@ -160,6 +215,11 @@
 }
 .standards details label { font-weight: 400 }
 .ac-form .ac-check input { margin: 0; width: 16px; height: 16px; accent-color: var(--brand) }
+#ac-prerequisites { margin-bottom: 14px; font-size: 13px }
+#ac-prerequisites summary span { color: var(--sub) }
+#ac-prerequisites p { margin-bottom: 6px }
+#ac-prerequisites label { cursor: pointer; font-weight: 400; margin: 0; padding: 4px 0 }
+#ac-prerequisites input { flex: none }
 .ac-plan { border: 1px solid var(--line); border-radius: 10px; padding: 14px 15px; font-size: 13px }
 .ac-plan b { display: flex; gap: 7px; align-items: center }
 .ac-plan svg { color: var(--brand) }
@@ -187,6 +247,10 @@
   .ac-job { padding-inline: 9px }
 }
 @media (max-width: 800px) {
+  .ac-summary .ac-usage { margin: 0 14px; gap: 6px 12px }
+  .ac-slots { margin: 0 14px }
+  .ac-slot { width: 100% }
+  .ac-slot b { flex: 1; max-width: none; text-align: left }
   .ac-phase-info { flex-direction: column }
   .ac-phase-info > div { width: 100% }
   .top .control span { display: none }
@@ -199,7 +263,7 @@
   #ac-jobs { max-height: 290px }
   #ac-events { max-height: 45dvh }
   #ac-events, .ac-detail, #ac-controls:not(:empty), #ac-info .ac-section { padding-inline: 15px }
-  .ac-detail button { font-size: 16px }
+  .ac-detail > button { font-size: 16px }
   .ac-detail button .num { font-size: 15px }
   .ac-empty { padding: 35px 14px }
   .ac-heading { padding-block: 21px 15px }
@@ -207,13 +271,13 @@
 }
 @media (max-width: 540px) {
   .ac-form .ac-models, .ac-form .ac-dispatch-options { display: block }
-  html:lang(en) .ac-heading .ac-actions {
+  .ac-heading .ac-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  html:lang(en) .ac-heading .ac-actions .primary { margin: 0 }
-  html:lang(en) .ac-heading .ac-actions button { white-space: normal; height: auto; min-height: 38px }
-  html:lang(en) .ac-heading .ac-actions button:only-child { grid-column: 1 / -1 }
+  .ac-heading .ac-actions .primary { margin: 0 }
+  .ac-heading .ac-actions button { white-space: normal; height: auto; min-height: 38px }
+  .ac-heading .ac-actions button:last-child:nth-child(odd) { grid-column: 1 / -1 }
   html:lang(en) #ac-info .ac-section { flex-wrap: wrap }
   html:lang(en) .ac-form .fields { display: block }
 }

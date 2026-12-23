@@ -63,6 +63,29 @@ const messages = {
   '请选择本机工程文件夹，不能使用磁盘根目录': 'Choose a project folder, not a drive root.',
   '工程目录不能与 QuestBoard 目录重叠': 'Keep the game project and QuestBoard in separate folders.',
   '找不到 Codex，请安装官方客户端或配置 QUESTBOARD_CODEX_BIN 指向 CLI 可执行文件': 'Codex was not found. Install the official client or set QUESTBOARD_CODEX_BIN to the CLI executable.',
+  '请选择对话': 'Choose a conversation.',
+  '对话内容为空或过长': 'This message is empty or too long.',
+  '该对话正在回复中': 'This conversation is already generating a reply.',
+  '已停止生成': 'Generation stopped.',
+  '找不到该项目的对话': 'Chat not found in this project.',
+  '请等待当前回复完成或先停止生成': 'Wait for the current reply or stop generating.',
+  '请新建对话再切换平台': 'Start a new chat to switch providers.',
+  '每个附件不能超过 8 MiB': 'Each file may be up to 8 MiB.',
+  '请新建对话再切换模式': 'Start a new chat to switch modes.',
+  '每类参考资料最多 12 项': 'Add up to 12 items per reference type.',
+  '草稿已发布或已更新': 'This draft was published or revised.',
+  '请重试最近一条未发布的消息': 'Only the latest unpublished message can be retried.',
+  '此平台不支持对话': 'Chat is unavailable for this provider.',
+  '找不到该对话的图片': 'Image not found in this chat.',
+  '请先在执行设置中绑定工程目录': 'Connect the project folder in execution settings first.',
+  '该文件不用于对话': 'This file cannot be used in chat.',
+  '找不到该工程目录': 'Project directory not found.',
+  '请选择 2 MiB 以内的文本文件': 'Choose a text file up to 2 MiB.',
+  '请引用文本文件，图片请通过附件上传': 'Reference a text file or upload an image as an attachment.',
+  '平台没有返回回复，请检查登录与可用模型': 'No reply received. Check your login and available models.',
+  '对话启动失败，请检查平台连接和工程目录': 'Could not start this chat. Check the provider and project folder.',
+  '平台连接未正常关闭': 'The provider connection did not close cleanly.',
+  '附件或前置需求编号无效': 'Invalid attachment or prerequisite IDs.',
   ...centerMessages,
 };
 export function message(text) {
@@ -75,6 +98,7 @@ export function message(text) {
     if (match[2]) return label + ' is invalid.';
     if (text.startsWith('请填写')) return label + ' is required.';
   }
+  if (text.startsWith('找不到工程文件 ')) return 'Project file not found: ' + text.slice('找不到工程文件 '.length);
   const missing = '尚未创建制作标准目录 ';
   if (text.startsWith(missing)) return 'Standards folder not created yet: ' + text.slice(missing.length);
   return formatCenterMessage(text);

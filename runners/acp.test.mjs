@@ -6,14 +6,15 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { modelFailure } from './acp-errors.mjs';
-import { acpAdapter } from './acp.mjs';
+import { acpAdapter, acpDriver } from './acp.mjs';
 
 const config = { name: 'Local ACP', command: process.execPath };
 const fixture = scenario => [fileURLToPath(import.meta.url), '--fake-acp', scenario];
 const id = 'agent-session-81';
 const record = { text: 'current ticket only' };
+const refName = 'Doc #1 %.md';
 const read = input => {
   const lines = createInterface({ input })[Symbol.asyncIterator]();
   return async () => JSON.parse((await lines.next()).value);
@@ -53,10 +54,14 @@ async function agent(scenario) {
   const path = join(process.cwd(), 'result.txt');
   const edit = { kind: 'edit', locations: [{ path }] };
   const hello = await receive();
+  const port = scenario === 'recover' ? '4031' : scenario === 'load' ? '4032' : undefined;
+  assert.equal(process.env.MCP_NATIVE_PORT, port);
+  assert.equal(process.env.QB_MCP_PORT, port);
   assert.equal(hello.method, 'initialize');
   assert.equal(hello.params.protocolVersion, 1);
   assert.deepEqual(hello.params.clientCapabilities, {});
-  const directories = scenario.startsWith('roots-');
+  const chat = scenario === 'chat' || scenario === 'pure';
+  const directories = scenario.startsWith('roots-') || chat;
   const capabilities = { loadSession: scenario !== 'no-load' };
   if (directories) capabilities.sessionCapabilities = { additionalDirectories: {} };
   reply(hello, { protocolVersion: scenario === 'v2' ? 2 : 1, agentCapabilities: capabilities });
@@ -66,6 +71,14 @@ async function agent(scenario) {
   assert.equal(start.method, load ? 'session/load' : 'session/new');
   assert.equal(start.params.sessionId, load ? id : undefined);
   assert.equal(start.params.cwd, process.cwd());
+  const attachments = join(process.cwd(), 'uploads');
+  if (scenario === 'chat') assert.deepEqual(start.params.additionalDirectories, [attachments]);
+  if (scenario === 'pure') assert.deepEqual(start.params.additionalDirectories, []);
+  const chatPrompt = [
+    { type: 'text', text: 'design' },
+    { type: 'image', mimeType: 'image/png', data: 'AQ==' },
+    { type: 'resource_link', uri: pathToFileURL(join(scenario === 'chat' ? attachments : process.cwd(), refName)).href, name: refName },
+  ];
   assert.equal(start.params.mcpServers.length, 1);
   if (directories) assert.ok(Array.isArray(start.params.additionalDirectories));
   else assert.equal(start.params.additionalDirectories, undefined);
@@ -109,15 +122,39 @@ async function agent(scenario) {
     method: 'session/update', params: { sessionId, update: { sessionUpdate, content: { type: 'text', text } } },
   });
   try {
-    await mcp(1, 'initialize', { protocolVersion: '2025-11-25' });
+    const init = await mcp(1, 'initialize', { protocolVersion: '2025-11-25' });
     write(child.stdin, { method: 'notifications/initialized' });
-    assert.equal((await ticket(2)).isError, true);
+    if (chat) assert.equal(init.instructions, scenario === 'pure' ? '' : 'Design only');
+    else assert.equal((await ticket(2)).isError, true);
     assert.deepEqual(await ask(edit), no);
     assert.deepEqual(await ask(readTicket), no);
     if (load) chunk('history must not count');
     const session = load ? {} : { sessionId: id };
     if (directories) session.additionalDirectories = start.params.additionalDirectories;
     reply(start, session);
+    if (chat) {
+      const mode = await receive();
+      assert.equal(mode.method, 'session/set_mode');
+      assert.equal(mode.params.modeId, 'auto');
+      reply(mode, {});
+      if (scenario === 'chat') {
+        const model = await receive();
+        assert.equal(model.method, 'session/set_model');
+        assert.equal(model.params.modelId, 'sample-model');
+        reply(model, {});
+      }
+      const request = await receive();
+      assert.deepEqual(request.params.prompt, chatPrompt);
+      assert.deepEqual(await ask(edit), no);
+      assert.deepEqual(await ask({ kind: 'execute' }), no);
+      assert.deepEqual(await ask(readTicket), no);
+      assert.deepEqual(await ask(invoke('list_tickets')), yes);
+      const list = await mcp(6, 'tools/call', { name: 'list_tickets', arguments: {} });
+      assert.equal(list.content[0].text, 'tickets');
+      chunk('visible');
+      chunk('private', id, 'agent_thought_chunk');
+      return reply(request, { stopReason: 'end_turn' });
+    }
     const prompt = await receive();
     assert.equal(prompt.method, 'session/prompt');
     assert.equal(prompt.params.sessionId, id);
@@ -243,7 +280,8 @@ async function setup(t, scenario, resume = false) {
   const extra = ['grants', 'roots-new', 'roots-load', 'roots-broader'].includes(scenario)
     && await mkdtemp(join(tmpdir(), 'questboard-extra-'));
   const permissions = { network: !!extra, writableRoots: extra ? [extra] : [] };
-  const driver = adapter.create({ cwd, fetched: () => calls > 0, tools: [{
+  const mcpPort = scenario === 'recover' ? 4031 : scenario === 'load' ? 4032 : null;
+  const driver = adapter.create({ cwd, mcpPort, fetched: () => calls > 0, tools: [{
     name: 'questboard_read', description: 'Read assignment', inputSchema: { type: 'object' },
     async call() { calls++; return extra ? { text: JSON.stringify({ grant: permissions }) } : record; },
   }] });
@@ -254,6 +292,30 @@ async function setup(t, scenario, resume = false) {
 
 if (process.argv[2] === '--fake-acp') await agent(process.argv[3]);
 else {
+  test('Antigravity advertises native file references', () => {
+    const adapter = acpAdapter({ command: join(tmpdir(), 'agy.exe') });
+    assert.equal(adapter.chat.resourceLinks, true);
+  });
+
+  for (const scenario of ['chat', 'pure']) {
+    test('Antigravity ' + scenario + ' uses auto, native images and scoped file references', async t => {
+      const cwd = await mkdtemp(join(tmpdir(), 'questboard-acp-chat-'));
+      const chat = scenario === 'chat' ? { instructions: 'Design only', attachments: join(cwd, 'uploads') } : {};
+      const tools = [{
+        name: 'list_tickets', description: 'List tickets', inputSchema: { type: 'object' }, call: () => ({ text: 'tickets' }),
+      }];
+      const driver = acpDriver({ command: process.execPath, args: fixture(scenario), chat,
+        model: scenario === 'chat' ? 'sample-model' : undefined }, cwd, tools, true);
+      t.after(async () => { await driver.close(); await removeEmptyDir(cwd); });
+      const session = await driver.open({ cwd, readOnly: false });
+      const events = [];
+      const reply = await session.run('design', (kind, value) => events.push([kind, value]),
+        ['data:image/png;base64,AQ=='], [join(chat.attachments ?? cwd, refName)]);
+      assert.equal(reply.answer, 'visible');
+      assert.deepEqual(events.slice(1), [['delta', 'visible']]);
+    });
+  }
+
   test('ACP recovers a dropped startup without requiring session support', async t => {
     const { driver, options } = await setup(t, 'startup');
     const session = await driver.open(options);

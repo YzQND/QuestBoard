@@ -42,7 +42,7 @@ export function capabilities(id, p) {
 
 export const providers = new Map();
 register(providers, 'codex', {
-  name: 'Codex', create: codex, catalog: codexCatalog, link: sessionLink,
+  name: 'Codex', chat: true, create: codex, catalog: codexCatalog, link: sessionLink,
   tools: true, sandbox: true, resume: true, phases: true, steer: true, interrupt: true,
   images: true, extraRoots: true,
 });

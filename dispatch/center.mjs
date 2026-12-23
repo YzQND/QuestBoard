@@ -1,13 +1,16 @@
 import { Workshop } from './workshop.mjs';
 import { assetWait } from './versions.mjs';
+import { breakCycle, dependencies, desired, waiting } from './scheduling.mjs';
 import { work } from './worker.mjs';
 import { area } from './worktrees.mjs';
+import { storedPath, runtimePath } from './paths.mjs';
 import { channelLabel, engineProfile, legacyChannel, needsEditor, sameChannel } from './engines.mjs';
 import { capabilities, providers as defaults } from '../runners/index.mjs';
 import { chooseProjectFolder, setupProject } from '../src/project-setup.mjs';
-import { busy, defaultStandardsDir, ensure, LIMIT } from './queue.mjs';
-import { workspace, conflict, scopes, readOnly, channelRoots, key, overlap } from './resources.mjs';
-import { brief, deliveryOf, requested, validateRequest } from './brief.mjs';
+import { busy, defaultStandardsDir, ensure } from './queue.mjs';
+import { workspace, conflict, scopes, readOnly, channelRoots, isolatedUE, key, overlap } from './resources.mjs';
+import { leasePort, portFree } from './ue-ports.mjs';
+import { brief, parseAnswer, validateRequest } from './brief.mjs';
 import { prepareGit, finishGit, gitGrant } from './delivery.mjs';
 import { deliveryImages } from './attachments.mjs';
 import { readCatalog, selectModel } from './models.mjs';
@@ -20,37 +23,16 @@ const clean = (value, length = 4000) => {
 const safe = error => error.safe || error.status === 400 ? error.message : '执行器连接异常，请检查执行环境';
 const redact = value => String(value).replace(/\b(?:sk-[\w-]{12,}|Bearer\s+\S+|[0-9a-f]{48})\b/gi, '[已隐藏]');
 const live = j => j.status !== 'queued' && !j.request;
-const desired = job => job.request ? { ...job, ...job.request } : job;
 
 function resources(q, stopped) {
   const manual = q.manual();
   const jobs = q.current();
   const occupying = jobs.filter(live).concat(manual.filter(j => j.cwd));
-  const active = occupying.filter(j => j.status !== 'held').length;
   const lane = q.versions.lane();
-  return { manual, jobs, occupying, active, lane, locks: q.versions.allLocks(), writing: q.fileWrites, stopped };
-}
-
-function waiting(job, state) {
-  if (state.stopped.has(job.provider)) return state.stopped.get(job.provider);
-  const target = desired(job);
-  if (state.writing.has(job.project)) return '正在处理人工变更';
-  if (state.lane && ((target.ue && sameChannel(target, state.lane)) || (target.exclusive && target.project === state.lane.project))) {
-    return channelLabel(target) + '正在验证交付 #' + state.lane.ticket;
-  }
-  const retained = assetWait(target, state.locks);
-  if (retained) return retained;
-  for (const other of state.occupying) {
-    const reason = conflict(target, other);
-    if (reason) return `${reason} · 等待 #${other.ticket} 释放`;
-  }
-  for (const earlier of state.jobs) {
-    if (state.stopped.has(earlier.provider) || !earlier.request || (job.request && earlier.sequence >= job.sequence)) continue;
-    // Don't let a contender for a retained asset prevent its owner finishing.
-    if (earlier.isolated && assetWait(desired(earlier), state.locks)) continue;
-    if (conflict(target, desired(earlier))) return `等待较早申请的 #${earlier.ticket} 获取资源`;
-  }
-  return state.active >= LIMIT ? '执行名额已满' : '';
+  const capacity = q.capacity(jobs, manual);
+  return { manual, jobs, occupying, lane, ...capacity,
+    editors: occupying.filter(j => j.ue && legacyChannel(j)).length,
+    dependencies: dependencies(q, jobs, capacity.slots), locks: q.versions.allLocks(), writing: q.fileWrites, stopped };
 }
 
 function revalidate(job) {
@@ -82,6 +64,7 @@ export class Center {
   }
 
   start() {
+    const interrupted = [];
     this.store.control((q, tx) => {
       q.owner(true);
       q.versions.recover(tx.now);
@@ -102,9 +85,11 @@ export class Center {
         if (job.status === 'running' && job.dynamic && job.session && job.request &&
             job.sequence > 0 && !job.ue && !job.paths.length && !job.exclusive) continue;
         q.update(job, 'held', '服务曾中断，请先确认原进程已停止，再继续或移交', tx.now);
+        if (job.status === 'starting' && job.dynamic && q.pendingGrant(job.id)) interrupted.push(q.job(job.id));
       }
       tx.renew();
     });
+    for (const job of interrupted) this.workshop.track(this.releaseUnused(job, true));
     this.timer = setInterval(() => {
       try {
         this.store.control((q, tx) => tx.renew());
@@ -151,7 +136,7 @@ export class Center {
     if (this.stopped.has(id)) return this.stopped.get(id);
     const active = [...this.runners.values()].filter(r => r.job.provider === id);
     if (active.some(r => !r.ready)) return '正在连接执行平台';
-    if (active.length >= (this.providers.get(id)?.limit ?? LIMIT)) return '执行名额已满';
+    if (active.length >= (this.providers.get(id)?.limit ?? Infinity)) return '执行名额已满';
     return '';
   }
 
@@ -160,29 +145,44 @@ export class Center {
       project = tx.project(project);
       const state = resources(q, this.stopped);
       const settings = this.settings(q, project);
-      const jobs = state.jobs.filter(j => j.project === project).concat(q.history(project))
+      const slots = [...state.slots.values()];
+      const deliveries = slots.filter(s => s.project === project && !state.jobs.some(j => j.id === s.job)).map(s => s.job);
+      const jobs = state.jobs.filter(j => j.project === project).concat(q.history(project, deliveries))
         .sort((a, b) => b.id - a.id).map(job => {
-          const { session, cwd, channelRoots, ...visible } = job;
+          const { session, cwd, channelRoots, slotOwner, ...visible } = job;
           const provider = this.providers.get(job.provider);
           const runner = this.runners.get(job.id);
+          const canSync = !!provider?.resume && this.workshop.canSync(q, job);
+          const syncConflicts = canSync && q.gitState(job.id)?.syncConflict?.paths || [];
+          const pending = job.request || job.status === 'queued' ? waiting(job, state) : null;
           return {
-            ...visible, reason: job.request
-              ? waiting(job, state) || this.platformWait(job.provider) || (this.paused ? '调度暂停，资源申请已保存' : '正在分配资源')
-              : job.status === 'queued' ? waiting(job, state) || this.platformWait(job.provider) : job.reason,
+            waitingFor: pending?.waitingFor ?? [],
+            assetLocks: state.locks.filter(l => l.ticket === job.ticket || l.ticket === job.repairOf).map(l => l.path),
+            ...visible, reason: pending ? pending.reason || this.platformWait(job.provider) ||
+              (job.request ? this.paused ? '调度暂停，资源申请已保存' : '正在分配资源' : '') : job.reason,
             link: session && provider?.link ? provider.link(session) : '',
             canSteer: provider?.steer !== false && job.status === 'running' && !runner?.finalizing && !!runner?.session?.steer,
             canStop: job.status === 'running' && (!!job.request || (provider?.interrupt !== false && !runner?.finalizing && !!runner?.session?.interrupt)),
             canResume: job.status === 'held' && !!provider?.resume && !!session,
+            canSync, syncConflicts, canResolve: !!syncConflicts.length && !job.paths.length,
           };
         });
       return {
-        project, settings, jobs, paused: this.paused, reason: this.reason,
+        project, settings, projectPath: storedPath(settings.cwd), jobs, paused: this.paused, reason: this.reason,
+        retention: q.versions.retention(project),
         autoIntegration: !!settings.isolated && this.workshop.automatic(settings.cwd),
         defaultProvider: this.defaultProvider,
         providers: this.platforms().providers.map(p => ({ ...p, paused: this.stopped.get(p.id) || '' })),
-        active: state.active, limit: LIMIT, ueLimit: 1,
-        ueActive: Number([state.lane, ...state.occupying.filter(j => j.ue)]
-          .some(item => item && sameChannel({ project, ...settings }, item))),
+        active: state.active, limit: state.limit, ueCapacity: state.ueLimit,
+        physical: state.physical, laneTicket: state.lane?.ticket ?? null,
+        buildTicket: state.jobs.find(j => j.building)?.ticket ?? null,
+        assetLocks: state.locks.filter(l => l.project === project),
+        prerequisites: settings.isolated ? q.versions.prerequisites(project) : [],
+        agentSlots: slots.map(slot => this.workshop.building === slot.job
+          ? { ...slot, stage: 'building' } : slot),
+        ueLimit: legacyChannel(settings) ? state.ueLimit : 1,
+        ueActive: [state.lane, ...state.occupying.filter(j => j.ue)]
+          .filter(item => item && sameChannel({ project, ...settings }, item)).length,
         manual: state.manual.filter(j => j.project === project).map(({id,title,agent}) => ({id,title,agent})),
         available: q.available(project, settings, this.providers),
       };
@@ -200,7 +200,31 @@ export class Center {
       return setupProject(this.store, body, this.defaultProvider);
     }
     const { project } = body;
+    if (path === '/api/center/retention') {
+      this.store.control((q, tx) => {
+        ensure(tx.project(project) === project, '项目编号无效', 400);
+        ensure(this.workshop.recycling?.project !== project, '正在回收工作区，请稍后再保存');
+        q.versions.saveRetention(project, body);
+      });
+      this.workshop.nextRecycle = 0;
+      this.pump();
+      return { ok: true };
+    }
+    if (path === '/api/center/limits') {
+      this.store.control((q, tx) => {
+        ensure(tx.project(project) === project, '项目编号无效', 400);
+        q.saveLimits(body);
+      });
+      this.pump();
+      return { ok: true };
+    }
     if (path.startsWith('/api/center/work/')) return this.workshop.command(path, body);
+    const handoff = path.match(/^\/api\/center\/jobs\/([1-9]\d*)\/handoff$/);
+    if (handoff) {
+      const held = this.store.control(q => q.job(Number(handoff[1])));
+      if (held.status === 'held' && held.project === project && held.mcpPort)
+        ensure(await portFree(held.mcpPort), 'UE MCP 端口仍在使用，请先关闭对应编辑器');
+    }
     const dispatch = path === '/api/center/dispatch';
     let before, selection, root, platform;
     const checkSettings = (q, tx) => {
@@ -217,7 +241,7 @@ export class Center {
       const config = this.store.control(checkSettings);
       const cwd = clean(body.cwd ?? config.cwd);
       if (!cwd) return { standards: [], warning: '' };
-      return listStandards(workspace(cwd), body.standardsDir ?? config.standardsDir);
+      return listStandards(workspace(runtimePath(cwd)), body.standardsDir ?? config.standardsDir);
     }
     if (dispatch || path === '/api/center/settings' || path === '/api/center/catalog') {
       // External calls must not hold a SQLite transaction. Check for concurrent edits again below.
@@ -236,7 +260,7 @@ export class Center {
         return settings;
       });
       const cwd = dispatch ? before.cwd : clean(body.cwd ?? before.cwd);
-      root = cwd ? workspace(cwd) : '';
+      root = cwd ? workspace(runtimePath(cwd)) : '';
       if (path === '/api/center/settings' && (body.isolated ?? before.isolated)) {
         ensure(root && (body.gitCommit ?? before.gitCommit), '独立工作区需要启用 Git 代提交', 400);
         await work('inspect', { cwd: root });
@@ -265,33 +289,32 @@ export class Center {
       }
     }
     const pending = this.store.control((q, tx) => {
-      checkSettings(q, tx);
-      const config = q.settings(project);
+      const config = checkSettings(q, tx);
       switch (path) {
         case '/api/center/settings': {
           const { mode, provider = platform } = body;
           ensure(this.providers.has(provider) && ['manual', 'hybrid'].includes(mode), '执行平台或模式无效', 400);
-          const cwd = workspace(clean(body.cwd));
+          const cwd = workspace(runtimePath(clean(body.cwd)));
           ensure(cwd === root, '工程实际路径已变化，请重新选择');
-          if (q.manual().some(j => j.project === project)) {
-            ensure(config?.cwd === cwd, '已有手动任务，请在交付或释放后绑定工程目录');
-          }
-          const { network = config?.network ?? true, gitCommit = config?.gitCommit ?? true,
-            isolated = config?.isolated ?? false } = body;
+          const hasManual = q.manual().some(j => j.project === project);
+          if (hasManual) ensure(config.cwd === cwd, '已有手动任务，请在交付或释放后绑定工程目录');
+          const { network = config.network, gitCommit = config.gitCommit, isolated = config.isolated } = body;
           ensure(typeof isolated === 'boolean', '工作区模式无效', 400);
           ensure(!this.workshop.active(project), '正在处理人工变更，请稍后修改工程设置');
-          ensure(this.workshop.cleaning?.project !== project || (isolated && config?.cwd === cwd &&
+          ensure(this.workshop.cleaning?.project !== project || (isolated && config.cwd === cwd &&
             config.engineProfile === engineProfile(body.engine ?? before.engine, cwd)),
             '正在清理已验收工作区的缓存，请稍后切换工程或工作区模式');
-          if (isolated) ensure(!q.manual().some(j => j.project === project), '请先结束该工程的手动接单');
+          if (isolated) ensure(!hasManual, '请先结束该工程的手动接单');
           ensure(typeof network === 'boolean' && typeof gitCommit === 'boolean', '执行权限格式无效', 400);
-          const roots = channelRoots(cwd, body.channelRoots ?? (config?.cwd === cwd ? config.channelRoots : ''));
+          const roots = channelRoots(cwd, body.channelRoots ?? (config.cwd === cwd ? config.channelRoots : ''));
           const standardsDir = standardsDirectory(cwd, body.standardsDir ?? before.standardsDir);
-          q.save(project, { cwd, mode, provider, engine: body.engine ?? before.engine, ...selection, network, gitCommit, isolated, standardsDir, channelRoots: roots.join('\n') });
+          q.save(project, { cwd, mode, provider, engine: body.engine ?? config.engine, ...selection,
+            network, gitCommit, isolated, standardsDir, channelRoots: roots.join('\n') },
+            { old: config.cwd ? config : null, hasManual });
           break;
         }
         case '/api/center/dispatch': {
-          ensure(config, '请先设置工程目录和平台');
+          ensure(config.cwd, '请先设置工程目录和平台');
           ensure(!q.fileWrites.has(project), '正在整理人工改动，请稍后重新分派');
           const { kind, resumeFrom, editor = body.ue, dynamic = body.paths === undefined && editor === undefined } = body;
           ensure(body.ue === undefined || editor === body.ue, '资源模式与范围不匹配', 400);
@@ -316,7 +339,7 @@ export class Center {
           const ue = !dynamic && (editor || (autoLock && needsEditor(paths, config.engineProfile)));
           ensure(!ue || !config.channelRoots || provider.extraRoots !== false, '执行平台不支持附加目录', 400);
           q.enqueue(row, { ...config, ...selection, provider: platform, assignProvider: body.provider !== undefined,
-            kind, dynamic, ue, paths, standards, resumeFrom }, tx.now);
+            kind, dynamic, ue, paths, standards, resumeFrom, dependsOn: body.dependsOn }, tx.now);
           break;
         }
         case '/api/center/pause':
@@ -328,11 +351,11 @@ export class Center {
           this.reason = '';
           break;
         default: {
-          const match = path.match(/^\/api\/center\/jobs\/([1-9]\d*)\/(cancel|steer|stop|resume|handoff)$/);
+          const match = path.match(/^\/api\/center\/jobs\/([1-9]\d*)\/(cancel|steer|stop|resume|sync-resume|resolve-sync|handoff)$/);
           ensure(match, '找不到操作', 404);
           const job = q.job(Number(match[1]));
           ensure(job.project === project, '任务不属于当前项目', 403);
-          return this.action(q, tx, job, match[2], clean(body.text ?? ''));
+          return this.action(q, tx, job, match[2], clean(body.text ?? ''), body.updatedAt);
         }
       }
     });
@@ -342,29 +365,52 @@ export class Center {
     return { ok: true };
   }
 
-  action(q, tx, job, action, text) {
+  action(q, tx, job, action, text, updatedAt) {
+    if (action === 'stop' && updatedAt !== undefined)
+      ensure(job.request && job.updatedAt === updatedAt, '申请已变化，请刷新后核对');
     if (action === 'cancel') {
       ensure(job.status === 'queued', '只能取消排队任务');
       q.update(job, 'canceled', '已取消排队', tx.now);
     } else if (action === 'handoff') {
       ensure(job.status === 'held', '请先停止任务并确认已停止');
-      tx.finish(job, '已人工移交，保留执行记录。继续开发前请重新领取需求。');
+      const v = job.slotOwner && q.versions.get(job.id);
+      const linked = v && (v.parent || v.repair || q.versions.failedBuild(job.ticket));
+      const note = '本轮已移交，请先在「工程与版本」处理关联交付';
+      tx.finish(job, linked ? note : '已人工移交，保留执行记录。继续开发前请重新领取需求。');
       q.release(job, tx.now);
-      q.update(job, 'handed', '已释放资源，继续开发前请手动接单', tx.now);
-      this.pause('已暂停派发，移交的需求请先手动接单，再开启调度');
-    } else if (action === 'resume') {
+      q.update(job, 'handed', linked ? note : '已释放资源，继续开发前请手动接单', tx.now);
+      this.pause(linked ? note : '已暂停派发，移交的需求请先手动接单，再开启调度');
+    } else if (['resume', 'sync-resume', 'resolve-sync'].includes(action)) {
       ensure(job.status === 'held' && job.session && this.providers.get(job.provider)?.resume, '无法恢复该会话');
+      const resolveSync = action === 'resolve-sync';
+      const manualSync = resolveSync || action === 'sync-resume';
+      if (manualSync) {
+        ensure(job.updatedAt === updatedAt && this.workshop.canSync(q, job), '同步条件已变化，请刷新后核对工作区');
+        ensure(!this.workshop.active(job.project) && q.versions.lane()?.project !== job.project,
+          '请等待当前工程验证或写入结束再同步');
+      }
       ensure(!this.paused, '请先开启调度');
       const reason = this.platformWait(job.provider);
       ensure(!reason, reason);
-      ensure(resources(q, this.stopped).active < LIMIT, '并发名额已满，请稍后继续');
+      const state = resources(q, this.stopped);
+      ensure(state.available(job) && this.runners.size < state.limit, '并发名额已满，请稍后继续');
+      ensure(!this.workshop.active(job.project), '工程正在写入，请稍后重试');
       ensure(!q.fileWrites.has(job.project), '请等人工变更完成');
+      if (resolveSync) {
+        const paths = q.gitState(job.id)?.syncConflict?.paths;
+        ensure(!job.paths.length && paths?.length, '工作区没有待协调的文本冲突');
+        const grant = { ...job, paths };
+        ensure(!state.occupying.some(j => j.id !== job.id && conflict(grant, j)) &&
+          !assetWait(grant, state.locks), '冲突文件正在被占用，请稍后再协调');
+        q.db.prepare('UPDATE jobs SET paths=? WHERE id=?').run(JSON.stringify(paths), job.id);
+        job = grant;
+      }
       revalidate(job);
-      q.update(job, 'starting', '准备恢复原会话', tx.now);
+      q.update(job, 'starting', manualSync ? '正在安全同步工作区' : '准备恢复原会话', tx.now);
       if (text) q.log(job.id, 'steer', redact(text), tx.now);
-      return { launch: q.job(job.id), text };
+      return { launch: { ...q.job(job.id), manualSync, resolveSync }, text };
     } else if (action === 'stop' && job.request) {
-      q.update(job, 'held', '已撤回申请，当前未占用资源', tx.now);
+      q.update(job, 'held', job.isolated ? '已撤回申请，已修改的资产仍保留' : '已撤回申请，当前未占用资源', tx.now);
     } else {
       const runner = this.runners.get(job.id);
       ensure(job.status === 'running' && runner?.session && !runner.pending && !runner.finalizing, '当前没有可介入的轮次');
@@ -397,7 +443,7 @@ export class Center {
     if (this.paused || this.closing) return;
     this.workshop.pump();
     // Fill at most one connecting slot per platform, respecting shared locks.
-    while (!this.paused && !this.closing && this.runners.size < LIMIT) {
+    while (!this.paused && !this.closing) {
       const next = this.nextJob();
       if (!next) break;
       this.launch(next.job, '', next.phase);
@@ -406,15 +452,18 @@ export class Center {
 
   nextJob() {
     return this.store.control((q, tx) => {
-      const state = resources(q, this.stopped);
-      if (state.active >= LIMIT) return;
+      let state = resources(q, this.stopped);
+      if (breakCycle(q, state.jobs, state.locks, tx.now)) state = resources(q, this.stopped);
+      // At full logical capacity a continuation or repair may own a slot.
+      if (state.physical >= state.limit || this.runners.size >= state.limit) return;
       // The operator must first enable dispatch. Reuse the original session
       // exactly once, with the normal workspace audit before driver creation.
       for (const job of state.jobs) {
         const recovery = this.assetRecovery.get(job.id);
         if (!recovery || job.status !== 'held' || job.updatedAt !== recovery.updatedAt ||
             this.runners.has(job.id) || !this.providers.get(job.provider)?.resume ||
-            this.platformWait(job.provider) || state.writing.has(job.project)) continue;
+            this.platformWait(job.provider) || state.writing.has(job.project) || this.workshop.active(job.project) ||
+            !state.available(job)) continue;
         this.assetRecovery.delete(job.id);
         try { revalidate(job); }
         catch (error) {
@@ -432,18 +481,18 @@ export class Center {
       }
       const pending = state.jobs.filter(j => j.request).sort((a, b) => a.sequence - b.sequence);
       for (const job of pending) {
-        if (this.runners.has(job.id) || this.platformWait(job.provider) || waiting(job, state)) continue;
+        if (this.runners.has(job.id) || this.platformWait(job.provider) || waiting(job, state).reason) continue;
         try { revalidate(desired(job)); }
         catch (error) {
           if (!error.status) throw error;
           q.update(job, 'held', error.message, tx.now);
           continue;
         }
-        q.grant(job, tx.now);
-        return { job: q.job(job.id), phase: true };
+        const syncGrant = q.grant(job, tx.now);
+        return { job: { ...q.job(job.id), syncGrant }, phase: true };
       }
       for (const job of state.jobs) {
-        if (job.status !== 'queued' || this.platformWait(job.provider) || waiting(job, state)) continue;
+        if (job.status !== 'queued' || this.platformWait(job.provider) || waiting(job, state).reason) continue;
         try {
           revalidate(job);
           tx.take(job);
@@ -471,8 +520,8 @@ export class Center {
 
   write(id, kind, text) {
     text = redact(text);
-    const summary = kind === 'message' && deliveryOf(text);
-    if (kind === 'message' && requested(text)) return;
+    const summary = kind === 'message' && parseAnswer(text);
+    if (summary?.status === 'resources') return;
     this.store.control((q, tx) => {
       if (summary) {
         q.log(id, summary.status === 'blocked' ? 'error' : 'result', summary.result, tx.now);
@@ -486,6 +535,26 @@ export class Center {
     runner.stopTimer = setTimeout(() => {
       runner.abort?.(new Error('stop timeout'));
     }, 15000);
+  }
+
+  // A launching phase has not reached session.run yet. Re-read the receipt
+  // after workspace sync, which may have advanced the base and its stamps.
+  async releaseUnused(job, interrupted = false) {
+    const { grant, task, last } = this.store.control(q => ({
+      grant: q.pendingGrant(job.id), task: q.versions.get(job.id)?.task, last: q.gitState(job.id),
+    }));
+    if (!grant || !task || (job.mcpPort && !await portFree(job.mcpPort))) return;
+    const clean = await work('cleanReservations', { job, task, last }).catch(() => []);
+    this.store.control((q, tx) => {
+      const current = q.job(job.id);
+      if (current.updatedAt !== job.updatedAt || current.phase !== job.phase) return;
+      q.releaseSyncReservations(current, grant, tx.now, clean, interrupted);
+      if (interrupted && current.status === 'held' && clean.length === grant.acquired.length &&
+          !grant.acquired.some(a => q.versions.lockOwner(job.project, a.path) === job.ticket)) {
+        q.release(current, tx.now);
+        q.update(current, 'held', '启动中断，已核实本轮预留，等待恢复原会话', tx.now);
+      }
+    });
   }
 
   async execute(runner, text) {
@@ -509,17 +578,32 @@ export class Center {
       const isolated = job.isolated && await this.workshop.open(job);
       cwd = isolated ? isolated.task.path : job.cwd;
       gitState = isolated ? isolated.git : prepareGit(this.store, job, config.gitCommit);
+      if (gitState?.resolving) text = [
+        '本轮仅协调以下工作区文本冲突：' + gitState.resolving.join('、'),
+        '保留双方需求成果，解决所有 Git 冲突标记后再申请其他资源或交付。无法协调时请报告阻塞。', text,
+      ].filter(Boolean).join('\n');
+      if (job.waitCycle.length) text = [
+        '本轮只读。资产循环等待 #' + job.waitCycle.join(' → #') + '，刚才的资源申请已撤回。',
+        '请核对 grant.git.pending。缩小申请范围，或在已有成果独立满足验收时先交付。不要重复互锁申请或丢弃修改，无法拆分请报告阻塞。', text,
+      ].filter(Boolean).join('\n');
       const access = { git: gitGrant(job, gitState), network: config.network, port: this.port };
       if (isolated) {
         access.workspace = { isolated: true, path: cwd, branch: isolated.task.name,
           base: isolated.task.head, refreshedFrom: isolated.task.refreshedFrom, repair: isolated.repair };
+        if (job.ue && isolatedUE(job)) {
+          job.mcpPort = await leasePort(this.store, job);
+          access.mcpPort = job.mcpPort;
+          access.mcpUrl = 'http://127.0.0.1:' + job.mcpPort + '/mcp';
+          access.buildSlot = job.legacyBuild ? 'reserved' : 'questboard_build_slot';
+        }
         ensure(!this.closing && !this.paused, '服务已停止或暂停');
       }
       const log = value => this.write(job.id, 'tool', value);
-      const { prompt, tools, fetched } = brief(this.store, job, text, log, access);
+      const { prompt, tools, fetched } = brief(this.store, job, text, log, access, () => !runner.finalizing);
       enabled();
       inAdapter = true;
       const driver = runner.driver = await provider.create({ cwd, model: job.model, effort: job.effort,
+        ...(job.mcpPort && { mcpPort: job.mcpPort }),
         ...(provider.nativeTools && { fetched }),
         tools: provider.images === false ? tools.filter(t => t.name !== 'questboard_image') : tools });
       if (typeof driver?.close !== 'function' || typeof driver[thread ? 'resume' : 'open'] !== 'function')
@@ -574,17 +658,16 @@ export class Center {
         reason = '执行已中断，资源仍保留';
       } else if (response.status === 'completed') {
         inAdapter = false;
-        const answer = redact(response.answer);
-        const proposal = job.dynamic && requested(answer);
-        result = deliveryOf(answer);
-        if (!fetched() && result?.status !== 'blocked') {
+        const answer = parseAnswer(redact(response.answer));
+        if (!fetched() && answer?.status !== 'blocked') {
           reason = '本轮未读取当前工单和授权，已暂停。请检查平台读取工具后继续。';
-        } else if (proposal) {
-          const next = validateRequest(job, proposal);
+        } else if (job.dynamic && answer?.status === 'resources') {
+          const next = validateRequest(job, answer);
           ensure(!next.ue || !config.channelRoots || provider.extraRoots !== false, '执行平台不支持附加目录', 400);
           request = next;
-        } else if (!result) reason = '缺少有效的完成说明与验证结果，请核对记录后继续';
-        else if (result.status === 'blocked') reason = result.result.slice(0, 480);
+        } else if (answer?.status === 'review') result = answer;
+        else if (answer?.status === 'blocked') reason = answer.result.slice(0, 480);
+        else reason = '缺少有效的完成说明与验证结果，请核对记录后继续';
       } else throw new Error();
     } catch (error) {
       reason = this.closing ? '服务停止，需检查任务后再继续'
@@ -605,9 +688,23 @@ export class Center {
       try { await runner.driver?.close(); }
       catch {
         this.pause('无法确认执行器已关闭，请检查原进程');
+        runner.unconfirmed = true;
         reason = this.reason;
         failed = false;
       }
+    }
+    if (!runner.ready && job.mcpPort && !await portFree(job.mcpPort)) {
+      runner.unconfirmed = true;
+      failed = false;
+      reason = 'UE MCP 端口仍在使用，请先关闭对应编辑器';
+    }
+    if (!runner.ready && job.syncGrant && !runner.unconfirmed) {
+      await this.releaseUnused(this.store.control(q => q.job(job.id)));
+    }
+    // Never give another job the address of an editor that is still alive.
+    if (job.mcpPort && !reason && !runner.interrupted) {
+      if (!await portFree(job.mcpPort)) reason = 'UE MCP 端口仍在使用，请先关闭对应编辑器';
+      else if (!job.legacyBuild && this.store.control(q => q.job(job.id).building)) reason = '编译通道尚未释放，请确认编译结束后释放';
     }
     // Validate the whole attachment set before committing any files or
     // releasing the grant. The bytes stay out of the Git worker and job log.
@@ -645,7 +742,7 @@ export class Center {
         if (images.length) q.log(current.id, 'status', '已保存 ' + images.length + ' 张交付图片，可在需求详情中查看', tx.now);
         q.update(current, 'review', '已提交至待验收', tx.now);
       } else {
-        if (runner.phase && !runner.ready) q.release(current, tx.now);
+        if (!runner.ready && !runner.unconfirmed && (runner.phase || (job.resolveSync && !gitState))) q.release(current, tx.now);
         if (failed) tx.finish(current, reason);
         q.update(current, failed ? 'failed' : 'held', reason || '等待人工检查', tx.now);
       }

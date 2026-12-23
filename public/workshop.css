@@ -2,7 +2,7 @@
 .wb-intro { color: #514491; background: var(--tint); border-radius: 10px; font-size: 13px; padding: 13px 18px; margin-bottom: 14px; line-height: 1.8 }
 .wb-intro b { margin-right: 14px }
 #wb-badge { background: #fff4da; color: #86500b; border-radius: 8px; padding: 7px 10px; display: flex; align-items: center; gap: 5px; font-size: 13px }
-@media (max-width: 1000px) { #wb-badge span { display: none } }
+@media (max-width: 1000px) { #wb-badge span, #wb-badge [data-help] { display: none } }
 @media (max-width: 500px) { #wb-badge { font-size: 11px; gap: 3px; padding-inline: 5px } }
 .wb-nav, .wb-nav nav, .wb-tab, .wb-bar, .wb-entry, .wb-copy, .wb-refs,
 .wb-proof b, .wb-link, .wb-actions, .wb-empty {
@@ -34,6 +34,21 @@
 .wb-refs svg { margin-right: 3%; color: var(--quiet) }
 .wb-refs > div:last-child b { color: var(--brand) }
 .wb-actions { flex-wrap: wrap; gap: 8px; margin: 17px 0 9px }
+.wb-round { padding: 17px 0; border-top: 1px solid var(--line) }
+.wb-round .wb-actions { margin-block: 10px 0 }
+.wb-round .wb-hint { margin-block: 9px 3px }
+.wb-round .wb-hint > svg { margin-right: 3px }
+.wb-round .wb-bar b { font-size: 14px }
+.wb-round .wb-copy { padding-left: 22px }
+#wb-history .wb-actions button { white-space: normal; height: auto; min-height: 36px; overflow-wrap: anywhere }
+.wb-impact { max-height: 36dvh; padding-inline: 12px; background: var(--surface); border-radius: 9px; margin-bottom: 16px }
+.wb-impact .wb-entry { flex-wrap: wrap; gap: 5px }
+.wb-impact .wb-entry code { flex: 1 1 230px; min-width: 0; font: 13px Consolas, "Cascadia Mono", monospace; color: var(--ink) }
+.wb-related { padding-block: 8px; font-size: 13px }
+.wb-related summary { cursor: pointer; font-weight: 600 }
+.wb-related + .wb-related { border-top: 1px solid var(--line) }
+.wb-related div { padding: 5px 0 0 15px; color: var(--sub) }
+.wb-dialog label.ac-check input { flex: none }
 .wb-copy { justify-content: space-between; gap: 8px; color: var(--sub) }
 .wb-copy button { flex-shrink: 0 }
 .wb-proof, .wb-check { margin-top: 15px; padding: 15px 18px; border-radius: 10px; line-height: 1.65; font-size: 13px }
@@ -79,6 +94,9 @@ dialog.wb-dialog { width: min(95vw, 920px) }
   .wb-refs > svg { display: none }
   .wb-refs b code { font-size: 12px }
   .wb-entry { gap: 6px }
+}
+@media (max-width: 580px) {
+  .wb-nav nav:has([data-tab=history]) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
 }
 @media (max-width: 490px) {
   .wb-tab > svg { display: none }
