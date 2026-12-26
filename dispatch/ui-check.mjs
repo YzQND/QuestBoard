@@ -11,7 +11,8 @@ import { register } from '../runners/index.mjs';
 import { createServer } from '../src/http.mjs';
 import { Center } from './center.mjs';
 
-const store = new Store(':memory:');
+let clockOffset = 0;
+const store = new Store(':memory:', () => Date.now() + clockOffset);
 const project = store.createProject({ name: '浮岛纪行（隔离演示）' }).id;
 const categories = ['场景美术', '地编', '测试'];
 const tickets = ['调整风车浮岛的镜头与构图', '优化主角落地时的镜头缓动', '整理场景验收清单']
@@ -303,7 +304,7 @@ try {
   const waiting = status().jobs.find(job => job.id === 2);
   await click('ac-withdraw');
   await page.locator('#panel').getByText(/原会话和已有资产锁会保留/).waitFor();
-  await checkStale('jobs/2/stop', { project, updatedAt: waiting.updatedAt });
+  await checkStale('jobs/2/stop', { project, updatedAt: waiting.updatedAt, controlRevision: waiting.controlRevision });
   await click('ac-dispatch');
   await page.waitForSelector('#panel [name=model]:enabled');
   assert.equal(await choice(effort), '项目默认 · 深入');
@@ -373,7 +374,7 @@ try {
     assert.equal(await sync.count(), 0);
     const info = status();
     const held = info.jobs.find(job => job.id === 2);
-    const { updatedAt } = held;
+    const { updatedAt, controlRevision } = held;
     assert.equal(held.status, 'held');
     Object.assign(held, { isolated: true, canSync: true });
     info.settings.isolated = true;
@@ -390,9 +391,10 @@ try {
     await checkWidth();
     await shot('center-sync-resume');
     held.updatedAt++;
+    held.controlRevision++;
     held.title = '更新后的模拟需求';
     await page.locator('#ac-info').filter({ hasText: held.title }).waitFor();
-    await checkStale('jobs/2/sync-resume', { project, updatedAt, text });
+    await checkStale('jobs/2/sync-resume', { project, updatedAt, controlRevision, text });
     assert.equal(await page.locator('[data-do=ac-resolve-sync]').count(), 0);
     const asset = 'Content/Characters/' + 'Hero'.repeat(22) + '.uasset';
     const path = 'Source/Camera/' + 'Follow'.repeat(18) + '.cpp';
@@ -419,7 +421,7 @@ try {
     await page.fill('#panel textarea', text);
     await checkWidth();
     await shot('center-resolve-sync-mobile');
-    await checkStale('jobs/2/resolve-sync', { project, updatedAt: held.updatedAt, text });
+    await checkStale('jobs/2/resolve-sync', { project, updatedAt: held.updatedAt, controlRevision: held.controlRevision, text });
     await page.unroute(snapshot);
     await page.setViewportSize({ width: 1366, height: 920 });
     await select(2);
@@ -607,6 +609,49 @@ try {
     assert.equal(dispatches.at(-1).kind, kind);
     await page.click('#panel .modalhead [data-do=close]');
   }
+  // Re-dispatch retains unavailable inputs until the producer explicitly
+  // clears them. Switching tickets resets the selection to that ticket's own.
+  info.available.find(t => t.id === fresh.id).dependsOn = [tickets[2].id, 999];
+  await click('ac-dispatch');
+  await page.selectOption('#panel [name=ticket]', String(fresh.id));
+  const inherited = page.locator('#ac-prerequisites');
+  await inherited.getByText(/Unavailable/).waitFor();
+  assert.equal(await inherited.locator('input:checked').count(), 2);
+  await page.selectOption('#panel [name=ticket]', String(fix.id));
+  assert.ok(await inherited.isHidden());
+  await page.selectOption('#panel [name=ticket]', String(fresh.id));
+  for (const box of await inherited.locator('input').all()) await box.uncheck();
+  await send();
+  await page.locator('#panel .error').filter({ hasText: '模拟前置拦截' }).waitFor();
+  assert.deepEqual(dispatches.at(-1).dependsOn, []);
+  await page.click('#panel .modalhead [data-do=close]');
+  const bound = store.createProject({ name: '手动接单超时' }).id;
+  const folder = join(cwd, 'handoff');
+  mkdirSync(folder);
+  store.control(q => q.save(bound, { cwd: folder, provider: 'demo', engine: 'generic', model: '', mode: 'manual' }));
+  const manual = store.create({ project: bound, title: '外部进程', description: '等待确认' });
+  store.action(manual.id, 'claim', { actor: 'Tester' });
+  clockOffset += 60 * 60_000;
+  await page.goto(base + '/?project=' + bound + '&view=center');
+  await click('ac-release-expired');
+  assert.equal(store.get(manual.id).status, 'active');
+  const released = page.waitForResponse(base + '/api/center/release-expired');
+  await send();
+  assert.equal((await released).status(), 200);
+  assert.equal(store.get(manual.id).status, 'open');
+  await page.locator('[data-do=ac-release-expired]').waitFor({ state: 'hidden' });
+  const hold = store.control(q => {
+    const id = q.holdWrite(bound, 'chat', 27, folder);
+    q.finishWrite(id, true);
+    return id;
+  });
+  await click('ac-release-write');
+  assert.equal(center.snapshot(bound).uncertainWrites[0].id, hold);
+  const confirmed = page.waitForResponse(base + '/api/center/release-write');
+  await send();
+  assert.equal((await confirmed).status(), 200);
+  await page.locator('[data-do=ac-release-write]').waitFor({ state: 'hidden' });
+  assert.deepEqual(center.snapshot(bound).uncertainWrites, []);
   assert.deepEqual(errors, []);
   console.log('Agent center browser checks passed.');
 } finally {

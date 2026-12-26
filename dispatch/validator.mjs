@@ -34,26 +34,24 @@ function stopTree(child) {
     try { process.kill(-child.pid, 'SIGKILL'); return true; }
     catch { return false; }
   }
-  // Never reuse a PID after the validator itself has exited.
+  // Never reuse a PID after the original process has exited.
   if (child.exitCode !== null || child.signalCode || !isAbsolute(process.env.SystemRoot ?? '')) return false;
   const tool = join(process.env.SystemRoot, 'System32', 'taskkill.exe');
   return new Promise(resolve => execFile(tool, ['/PID', String(child.pid), '/T', '/F'],
     { windowsHide: true, timeout: 5000 }, error => resolve(!error)));
 }
 
-export function validateBuild(validator, version) {
-  return new Promise((resolve, reject) => {
-    const { verifyPath, plan, ticket } = version;
-    let output = '';
-    const save = data => { output = (output + data).slice(-6000); };
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GIT_|QUESTBOARD_)/i.test(k)));
-    const child = spawn(validator.program, validator.args, {
-      shell: false, windowsHide: true, detached: !windows, cwd: verifyPath, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...env, QB_CANDIDATE: plan.candidate, QB_TARGET: plan.target, QB_TICKET: String(ticket),
-        QB_VERIFY_DIR: verifyPath },
+// Keep inherited pipes open until any compiler or editor subprocess also exits.
+// The same timeout and tree shutdown apply to validation and post-merge builds.
+export function runBuildProcess({ program, args, timeoutSeconds = defaultTimeout }, cwd, env, save) {
+  return new Promise(resolve => {
+    const child = spawn(program, args, {
+      shell: false, windowsHide: true, detached: !windows, cwd, stdio: ['ignore', 'pipe', 'pipe'], env,
     });
-    child.stdout.setEncoding('utf8').on('data', save);
-    child.stderr.setEncoding('utf8').on('data', save);
+    for (const stream of [child.stdout, child.stderr]) {
+      if (save) stream.setEncoding('utf8').on('data', save);
+      else stream.resume();
+    }
     let timedOut = false;
     const timer = setTimeout(async () => {
       timedOut = true;
@@ -67,33 +65,44 @@ export function validateBuild(validator, version) {
         child.stderr.destroy();
         child.unref();
       }
-      reject(Object.assign(new Error(stopped ? '验证程序超时，进程已停止，请检查后重试'
-        : '验证程序超时，无法确认进程已退出，请核对后释放验证通道'),
-      { status: 409, validatorStopped: stopped, validatorUncertain: !stopped }));
-    }, (validator.timeoutSeconds ?? defaultTimeout) * 1000);
-    child.once('error', () => {
+      resolve({ timedOut, stopped });
+    }, timeoutSeconds * 1000);
+    child.once('error', error => {
       clearTimeout(timer);
-      reject(Object.assign(new Error('验证程序启动失败，请检查本机配置'), { status: 409 }));
+      if (!timedOut) resolve({ error });
     });
-    child.once('close', code => {
+    child.once('close', (code, signal) => {
       clearTimeout(timer);
-      if (timedOut) return;
-      const log = output.trim().replace(/\b(?:sk-[\w-]{12,}|Bearer\s+\S+|[0-9a-f]{48})\b/gi, '[已隐藏]');
-      const text = '验证程序退出码 ' + (code ?? '未知') + (log ? '\n' + log : '');
-      // A project can require an explicit machine-readable receipt. Never
-      // trust a zero exit code if its receipt names another build or omits tests.
-      const line = log.split(/\r?\n/).findLast(row => row.startsWith('QB_RESULT='));
-      if ((code === 0 || code === 42) && (validator.minPassed || line)) {
-        let receipt;
-        try { receipt = JSON.parse(line.slice('QB_RESULT='.length)); } catch {}
-        if (!receipt || receipt.candidate !== plan.candidate || typeof receipt.directory !== 'string' ||
-            key(receipt.directory) !== key(verifyPath) ||
-            ![receipt.passed, receipt.skipped, receipt.failed].every(n => Number.isSafeInteger(n) && n >= 0) ||
-            receipt.skipped || (code === 0 && (receipt.failed || receipt.passed < validator.minPassed))) {
-          return resolve({ code: 2, note: '验证回执缺失、版本不符或测试范围异常，需人工复核。\n' + text });
-        }
-      }
-      resolve({ code, note: text });
+      if (!timedOut) resolve({ code, signal });
     });
   });
+}
+
+export async function validateBuild(validator, version) {
+  const { verifyPath, plan, ticket } = version;
+  let output = '';
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GIT_|QUESTBOARD_)/i.test(k)));
+  const { code, error, timedOut, stopped } = await runBuildProcess(validator, verifyPath, {
+    ...env, QB_CANDIDATE: plan.candidate, QB_TARGET: plan.target, QB_TICKET: String(ticket), QB_VERIFY_DIR: verifyPath,
+  }, data => { output = (output + data).slice(-6000); });
+  if (error) throw Object.assign(new Error('验证程序启动失败，请检查本机配置'), { status: 409 });
+  if (timedOut) throw Object.assign(new Error(stopped ? '验证程序超时，进程已停止，请检查后重试'
+    : '验证程序超时，无法确认进程已退出，请核对后释放验证通道'),
+  { status: 409, validatorStopped: stopped, validatorUncertain: !stopped });
+  const log = output.trim().replace(/\b(?:sk-[\w-]{12,}|Bearer\s+\S+|[0-9a-f]{48})\b/gi, '[已隐藏]');
+  const text = '验证程序退出码 ' + (code ?? '未知') + (log ? '\n' + log : '');
+  // A project can require an explicit machine-readable receipt. Never
+  // trust a zero exit code if its receipt names another build or omits tests.
+  const line = log.split(/\r?\n/).findLast(row => row.startsWith('QB_RESULT='));
+  if ((code === 0 || code === 42) && (validator.minPassed || line)) {
+    let receipt;
+    try { receipt = JSON.parse(line.slice('QB_RESULT='.length)); } catch {}
+    if (!receipt || receipt.candidate !== plan.candidate || typeof receipt.directory !== 'string' ||
+        key(receipt.directory) !== key(verifyPath) ||
+        ![receipt.passed, receipt.skipped, receipt.failed].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        receipt.skipped || (code === 0 && (receipt.failed || receipt.passed < validator.minPassed))) {
+      return { code: 2, note: '验证回执缺失、版本不符或测试范围异常，需人工复核。\n' + text };
+    }
+  }
+  return { code, note: text };
 }

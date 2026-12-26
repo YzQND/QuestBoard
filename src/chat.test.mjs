@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -23,7 +24,7 @@ function setup(t) {
   store.control(q => q.save(project, { cwd, provider: 'local', model: '', mode: 'manual' }));
   const calls = [];
   const adapter = {
-    name: 'Local', chat: true, resume: true,
+    name: 'Local', chat: true, chatReadOnly: true, resume: true,
     catalog: () => ({ models: [{ id: 'small', efforts: [{ id: 'low' }] }], defaultModel: 'small' }),
     async create(options) {
       const finished = Promise.withResolvers();
@@ -67,10 +68,10 @@ function setup(t) {
     store.close();
     rmSync(cwd, { recursive: true, force: true });
   });
-  return { cwd, store, project, other, providers, command, send, adapter };
+  return { cwd, store, project, other, providers, command, send, adapter, chat };
 }
 
-test('discussion uses native file references, exposes only board tools and resumes without scheduling work', async t => {
+test('discussion uses native file references, exposes scoped project and board tools and resumes without scheduling work', async t => {
   const { cwd, project, store, send, command } = setup(t);
   writeFileSync(join(cwd, 'agent.md'), 'No combat in town.');
   mkdirSync(join(cwd, 'Docs'));
@@ -84,8 +85,9 @@ test('discussion uses native file references, exposes only board tools and resum
   assert.equal(call.options.cwd, cwd);
   assert.equal(call.options.model, 'small');
   assert.equal(call.options.effort, 'low');
-  assert.deepEqual(call.policy, { cwd, readOnly: false });
-  assert.deepEqual(call.options.tools.map(t => t.name), ['list_tickets', 'get_ticket', 'draft_ticket', 'create_ticket']);
+  assert.deepEqual(call.policy, { cwd, readOnly: true });
+  assert.deepEqual(call.options.tools.map(t => t.name), ['list_tickets', 'get_ticket', 'draft_ticket', 'create_ticket',
+    'list_project_files', 'read_project_file', 'write_project_file']);
   assert.match(call.options.chat.instructions, /QuestBoardForProducer.md/);
   assert.ok(call.prompt.includes(one.title));
   assert.doesNotMatch(call.prompt, /No combat|180ms|controller game|QuestBoardForProducer|策划|在动作末尾缓存输入/);
@@ -112,6 +114,388 @@ test('discussion uses native file references, exposes only board tools and resum
   assert.deepEqual(store.control(q => q.current()), []);
 });
 
+async function use(call, tool, args) {
+  return JSON.parse((await call.tool(tool, args)).text);
+}
+
+test('one chat can edit main natively while another reads and publishes without a second write grant', async t => {
+  const { adapter, cwd, send, store, project } = setup(t);
+  adapter.chatNativeWrite = true;
+  const writer = await send('整理设计文档');
+  assert.equal(writer.options.cwd, cwd);
+  assert.equal(writer.policy.readOnly, false);
+  const path = 'design.md';
+  writeFileSync(join(writer.policy.cwd, path), 'native change');
+  const saved = await use(writer, 'write_project_file', { path: 'docs/notes.md', text: 'notes' });
+  assert.ok(saved.version, saved.error);
+
+  const second = await send('直接发布需求', { pure: true });
+  assert.equal(second.policy.readOnly, true);
+  assert.deepEqual(store.control(q => q.writeFolders()), [cwd]);
+  const read = await use(second, 'read_project_file', { path });
+  assert.equal(read.text, 'native change');
+  const edit = () => use(second, 'write_project_file', { path, version: read.version, text: 'new draft' });
+  assert.match((await edit()).error, /占用/);
+  assert.equal(readFileSync(join(cwd, path), 'utf8'), 'native change');
+  const { published } = await use(second, 'create_ticket', { tickets: [one] });
+  assert.equal(store.get(published[0]).origin.chat, second.id);
+  assert.deepEqual(store.control(q => q.current()), []);
+
+  writer.finish('保存完成');
+  await writer.done;
+  assert.deepEqual(store.control(q => q.writeFolders()), []);
+  assert.ok((await edit()).version);
+  second.finish('已发布');
+  await second.done;
+  assert.equal(store.list({ project }).length, 1);
+});
+
+test('resuming a chat refreshes native writes and the project network preference each turn', async t => {
+  const { adapter, cwd, send, store, project } = setup(t);
+  adapter.chatNativeWrite = true;
+  const network = enabled => store.control(q => q.save(project, { ...q.settings(project), network: enabled }));
+  network(true);
+  const first = await send('开始');
+  assert.deepEqual(first.policy, { cwd, readOnly: false, permissions: { network: true } });
+  first.finish('完成');
+  await first.done;
+  network(false);
+  const other = await send('另一个对话');
+  const next = await send('继续', { id: first.id });
+  assert.deepEqual(next.policy, { cwd, readOnly: true, permissions: { network: false }, id: 'private-remote-id' });
+  next.finish('已读');
+  other.finish('完成');
+  await Promise.all([next.done, other.done]);
+  network(true);
+  const last = await send('再编辑', { id: first.id });
+  assert.deepEqual(last.policy, { ...first.policy, id: 'private-remote-id' });
+  last.finish('完成');
+  await last.done;
+});
+
+test('a native chat retains its grant through shutdown and marks a failed close uncertain', async t => {
+  const { adapter, cwd, send, command, store, project } = setup(t);
+  adapter.chatNativeWrite = true;
+  const create = adapter.create;
+  const closing = Promise.withResolvers();
+  const exit = Promise.withResolvers();
+  adapter.create = async options => ({ ...await create(options), close() {
+    closing.resolve();
+    return exit.promise;
+  } });
+  const writer = await send('更新设计');
+  adapter.create = create;
+  writer.finish('已保存');
+  await closing.promise;
+  try {
+    assert.deepEqual(store.control(q => q.writeFolders()), [cwd]);
+    assert.deepEqual(store.control(q => q.uncertainWrites(project)), []);
+  } finally { exit.reject(new Error('timeout')); }
+  await writer.done;
+  assert.match(command('read', writer).turns[0].error, /未正常关闭/);
+  const writes = () => store.control(q => q.uncertainWrites(project).map(({ kind, source }) => [kind, source]));
+  assert.deepEqual(writes(), [['chat', writer.turn]]);
+  const protectedChat = await send('继续讨论');
+  assert.equal(protectedChat.policy.readOnly, true);
+  protectedChat.finish('已读');
+  await protectedChat.done;
+  assert.deepEqual(writes(), [['chat', writer.turn]]);
+});
+
+test('ACP switches between main and scratch with fresh sessions and absolute project references', async t => {
+  const { adapter, cwd, send } = setup(t);
+  adapter.chatNativeWrite = true;
+  adapter.chat = { isolated: true, resourceLinks: true };
+  const file = join(cwd, 'Air.hlsl');
+  writeFileSync(file, 'shader source');
+  const paths = ['Air.hlsl'];
+  const first = await send('查看文件', { paths });
+  assert.equal(first.policy.cwd, cwd);
+  assert.deepEqual(first.refs, [file]);
+  first.finish('first analysis');
+  await first.done;
+
+  const other = await send('正在写入');
+  const scratch = await send('继续分析', { id: first.id, paths });
+  assert.notEqual(scratch.policy.cwd, cwd);
+  assert.equal(scratch.policy.readOnly, true);
+  assert.equal(scratch.policy.id, undefined);
+  assert.deepEqual(scratch.refs, [file]);
+  assert.match(scratch.prompt, /first analysis/);
+  scratch.finish('second analysis');
+  await scratch.done;
+  const resumed = await send('继续', { id: first.id, paths });
+  assert.equal(resumed.policy.cwd, scratch.policy.cwd);
+  assert.equal(resumed.policy.id, 'private-remote-id');
+  assert.deepEqual(resumed.refs, [file]);
+  resumed.finish('third analysis');
+  other.finish('完成');
+  await Promise.all([resumed.done, other.done]);
+
+  const main = await send('修改文件', { id: first.id, paths });
+  assert.equal(main.policy.cwd, cwd);
+  assert.equal(main.policy.readOnly, false);
+  assert.equal(main.policy.id, undefined);
+  assert.deepEqual(main.refs, [file]);
+  assert.match(main.prompt, /third analysis/);
+  main.finish('完成');
+  await main.done;
+});
+
+test('a queued branch waits for native main edits, then the next chat is protected until integration', async t => {
+  const { cwd, adapter, store, project, providers, send, chat } = setup(t);
+  adapter.chatNativeWrite = true;
+  const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q', '-b', 'main');
+  git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'base');
+  const head = git('rev-parse', 'HEAD');
+  store.control(q => q.save(project, { ...q.settings(project), network: true, isolated: true, gitCommit: true }));
+  const center = new Center(store, providers);
+  // Admit pending work on release, even if the producer immediately follows up.
+  let admitted;
+  center.launch = next => { admitted = next; };
+  chat.onWriteReleased = () => center.wake();
+  const writer = await send('编辑文件');
+  assert.equal(writer.policy.readOnly, false);
+  writeFileSync(join(cwd, 'producer.txt'), 'draft');
+  const ticket = store.create({ project, ...one });
+  const job = store.control((q, tx) => {
+    q.enqueue(ticket, { ...q.settings(project), dynamic: true, kind: 'once', ue: false, paths: [] }, tx.now);
+    return q.current()[0];
+  });
+  center.paused = false;
+  center.pump();
+  assert.equal(admitted, undefined);
+  assert.match(center.snapshot(project).jobs[0].reason, /等待对话/);
+  await assert.rejects(center.command('/api/center/work/commit', { project, cwd, message: 'busy' }), /正在写入/);
+  writer.finish('完成');
+  await writer.done;
+  assert.equal(admitted?.id, job.id);
+  assert.equal(admitted.status, 'starting');
+  center.paused = true;
+  const guarded = await send('更新文档', { id: writer.id });
+  assert.equal(guarded.policy.readOnly, true);
+  assert.equal(guarded.policy.permissions.network, true);
+  assert.deepEqual(store.control(q => q.writeFolders()), []);
+  const save = path => use(guarded, 'write_project_file', { path, text: 'doc' });
+  assert.match((await save('Source/a.txt')).error, /docs/);
+  assert.ok((await save('docs/review.md')).version);
+  store.control((q, tx) => {
+    q.update(q.job(job.id), 'running', '', tx.now);
+    const current = q.job(job.id);
+    tx.finish(current, 'ready', 'tested');
+    q.update(current, 'review', '', tx.now);
+    q.versions.edit(q.versions.get(job.id), 'publishing', { plan: { delta: ['docs/merge.md'] } }, tx.now);
+  });
+  assert.match((await save('docs/merge.md')).error, /占用/);
+  guarded.finish('完成');
+  await guarded.done;
+  store.control((q, tx) => q.versions.edit(q.versions.get(job.id), 'merged', {}, tx.now));
+  const final = await send('继续', { id: writer.id });
+  assert.equal(final.policy.readOnly, false);
+  final.finish('完成');
+  await final.done;
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('status', '--porcelain', '-uall'), '?? docs/review.md\n?? producer.txt');
+});
+
+test('two producers can discuss concurrently but cannot overwrite a newer edit or a shared grant', async t => {
+  const { cwd, store, project, send, command, providers } = setup(t);
+  const ticket = store.create({ project, ...one });
+  const first = await send('编辑文件');
+  const second = await send('讨论方案', { pure: true });
+  assert.equal(first.policy.readOnly, true);
+  assert.equal(second.policy.readOnly, true);
+  assert.deepEqual(store.control(q => q.writeFolders()), []);
+  const path = 'docs/设计/1.md';
+  const created = await use(first, 'write_project_file', { path, text: 'one' });
+  assert.ok(created.version, created.error);
+  const read = await use(second, 'read_project_file', { path });
+  assert.deepEqual(read, { text: 'one', version: created.version });
+  assert.ok((await use(second, 'write_project_file', { path, version: read.version, text: 'two' })).version);
+  assert.match((await use(first, 'write_project_file', { path, version: read.version, text: 'three' })).error, /已更新/);
+  assert.equal(readFileSync(join(cwd, path), 'utf8'), 'two');
+  const center = new Center(store, providers);
+  store.control((q, tx) => q.enqueue(ticket, { ...q.settings(project), kind: 'task', ue: false, paths: ['file.txt'] }, tx.now));
+  assert.equal(center.snapshot(project).jobs[0].reason, '');
+  store.control((q, tx) => q.update(q.current()[0], 'running', '', tx.now));
+  assert.match((await use(first, 'write_project_file', { path: 'file.txt', text: 'bad' })).error, /占用/);
+  assert.ok((await use(first, 'write_project_file', { path: 'other.md', text: 'fine' })).version);
+  first.finish('完成');
+  second.finish('了解');
+  await Promise.all([first.done, second.done]);
+  assert.equal(command('context').access, 'project');
+});
+
+test('project tools follow queued, active, returned, publishing and closed branches within one turn', async t => {
+  const { cwd, store, project, send, command, other } = setup(t);
+  const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(cwd, 'code.js'), 'producer');
+  git('add', 'code.js');
+  git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'base');
+  const head = git('rev-parse', 'HEAD');
+  store.control(q => q.save(project, { ...q.settings(project), isolated: true }));
+  const call = await send('写文档');
+  const save = (path, text = 'text', version) => use(call, 'write_project_file', { path, text, version });
+  const ticket = store.create({ project, ...one });
+  const id = store.control((q, tx) => {
+    q.enqueue(ticket, { ...q.settings(project), kind: 'auto', ue: false, paths: [] }, tx.now);
+    return q.current()[0].id;
+  });
+  assert.equal(command('context').access, 'project');
+  const read = await use(call, 'read_project_file', { path: 'code.js' });
+  const pending = save('code.js', 'stale result', read.version);
+  store.control((q, tx) => {
+    const job = q.job(id);
+    tx.take(job);
+    q.update(job, 'starting', '', tx.now);
+  });
+  assert.match((await pending).error, /docs/);
+  assert.equal(command('context').access, 'docs');
+  assert.equal(command('context', { project: other }).access, 'local');
+  assert.equal((await use(call, 'read_project_file', { path: 'code.js' })).text, 'producer');
+  for (const path of ['code.js', 'docs-old/file.md', 'docs/../x.md', 'docs/.git/config', 'docs/sub/../../src.js'])
+    assert.ok((await save(path)).error, path);
+  const doc = await save('./docs/draft.md');
+  assert.ok(doc.version, doc.error);
+  store.control((q, tx) => {
+    q.update(q.job(id), 'running', '', tx.now, 'branch');
+    const live = q.job(id);
+    tx.finish(live, 'ready', 'tested');
+    q.update(live, 'review', '', tx.now);
+  });
+  const edit = (state, patch = {}) => store.control((q, tx) => q.versions.edit(q.versions.get(id), state, patch, tx.now));
+  for (const state of ['waiting', 'fixing', 'returned']) {
+    edit(state);
+    assert.equal(command('context').access, 'docs');
+  }
+  edit('publishing', { plan: { delta: ['docs/merged.md'] } });
+  assert.match((await save('docs/merged.md')).error, /占用/);
+  assert.ok((await save('docs/second.md')).version);
+  edit('merged');
+  assert.equal(command('context').access, 'project');
+  assert.ok((await save('code.js', 'new', read.version)).version);
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('diff', '--cached', '--name-only'), '');
+  assert.equal(git('status', '--porcelain', '-uall'), 'M code.js\n?? docs/draft.md\n?? docs/second.md');
+  git('add', 'docs/draft.md');
+  assert.match((await save('docs/draft.md', 'change', doc.version)).error, /暂存/);
+  call.finish('done');
+  await call.done;
+});
+
+test('isolated ACP chats receive relative references, uploaded copies and the same project tools on resume', async t => {
+  const { cwd, adapter, send, store } = setup(t);
+  adapter.chat = { resourceLinks: true, isolated: true };
+  writeFileSync(join(cwd, 'design.md'), 'design');
+  const call = await send('review', { paths: ['design.md'], files: [{ name: 'notes.txt', text: 'abc' }] });
+  assert.notEqual(call.options.cwd, cwd);
+  assert.equal(call.policy.readOnly, true);
+  assert.equal(call.refs.length, 1);
+  assert.equal(readFileSync(call.refs[0], 'utf8'), 'abc');
+  assert.match(call.prompt, /design.md/);
+  assert.ok(!call.prompt.includes(cwd));
+  assert.equal((await use(call, 'read_project_file', { path: 'design.md' })).text, 'design');
+  writeFileSync(join(cwd, 'large.md'), '文'.repeat(200000));
+  const chunk = await use(call, 'read_project_file', { path: 'large.md' });
+  assert.equal(chunk.nextOffset, Buffer.byteLength(chunk.text));
+  const rest = await use(call, 'read_project_file', { path: 'large.md', offset: chunk.nextOffset });
+  assert.match(rest.text, /^文+$/);
+  assert.equal(chunk.editable, false);
+  writeFileSync(join(cwd, 'id_rsa'), 'private');
+  assert.ok((await use(call, 'read_project_file', { path: 'id_rsa' })).error);
+  assert.ok((await use(call, 'write_project_file', { path: 'docs/note.md', text: 'result' })).version);
+  assert.equal(readFileSync(join(cwd, 'docs/note.md'), 'utf8'), 'result');
+  call.finish('done');
+  await call.done;
+  const next = await send('continue', { id: call.id });
+  assert.equal(next.policy.id, 'private-remote-id');
+  assert.equal(next.policy.cwd, call.policy.cwd);
+  next.finish('done');
+  await next.done;
+  store.chats.db.prepare('UPDATE chats SET projectTools=0 WHERE id=?').run(call.id);
+  const upgraded = await send('upgrade', { id: call.id });
+  assert.equal(upgraded.policy.id, undefined);
+  assert.match(upgraded.prompt, /Prior discussion/);
+  upgraded.finish('done');
+  await upgraded.done;
+});
+
+test('a pending model lookup is cancellable and takes no write grant until launch', async t => {
+  const { store, project, adapter, chat, cwd, command, send } = setup(t);
+  const catalog = Promise.withResolvers();
+  const models = adapter.catalog();
+  adapter.catalog = () => catalog.promise;
+  adapter.chatReadOnly = true;
+  const turn = command('send', { actor: '策划', provider: 'local', prompt: '暂停' });
+  const done = chat.active.get(turn.id).done;
+  assert.equal(store.control(q => q.canWriteChat(project, cwd)), true);
+  command('stop', turn);
+  await done;
+  assert.equal(chat.active.size, 0);
+
+  const pending = send('只读讨论');
+  const ticket = store.create({ project, ...one });
+  store.action(ticket.id, 'claim', { actor: 'Tester' });
+  catalog.resolve(models);
+  const call = await pending;
+  assert.equal(call.policy.readOnly, true);
+  call.finish('已读');
+  await call.done;
+  assert.deepEqual(store.control(q => q.writeFolders()), []);
+});
+
+test('a checkout switch during model lookup cannot launch a stale chat', async t => {
+  const { store, project, adapter, chat, cwd, command } = setup(t);
+  const catalog = Promise.withResolvers();
+  const models = adapter.catalog();
+  adapter.catalog = () => catalog.promise;
+  const turn = command('send', { actor: '策划', provider: 'local', prompt: '换目录' });
+  const done = chat.active.get(turn.id).done;
+  const other = join(cwd, 'other');
+  mkdirSync(other);
+  store.control(q => q.save(project, { ...q.settings(project), cwd: other }));
+  catalog.resolve(models);
+  await done;
+  assert.match(command('read', turn).turns[0].error, /工程目录已变化/);
+  assert.deepEqual(store.control(q => q.writeFolders()), []);
+});
+
+test('a stopped chat loses tools, and legacy uncertain writes still need confirmation', async t => {
+  const { store, project, adapter, send, providers, command } = setup(t);
+  const center = new Center(store, providers);
+  const create = adapter.create;
+  adapter.create = async options => ({ ...await create(options), async close() { throw new Error('timeout'); } });
+  const ticket = store.create({ project, ...one });
+  const call = await send('直接发布需求');
+  call.finish('完成');
+  await call.done;
+  assert.match(command('read', call).turns[0].error, /未正常关闭/);
+  assert.throws(() => call.tool('create_ticket', { tickets: [one] }), /已停止/);
+  const writes = () => store.control(q => q.uncertainWrites(project));
+  assert.match((await use(call, 'write_project_file', { path: 'late.md', text: 'no' })).error, /已停止/);
+  assert.deepEqual(writes(), []);
+  store.control(q => q.finishWrite(q.holdWrite(project, 'chat', call.turn, q.settings(project).cwd), true));
+  const [{ id, kind, source }] = writes();
+  assert.equal(kind, 'chat');
+  assert.equal(source, call.turn);
+  assert.throws(() => store.action(ticket.id, 'claim', { actor: 'Tester' }), /对话/);
+
+  adapter.chatReadOnly = true;
+  const read = await send('只读讨论');
+  assert.equal(read.policy.readOnly, true);
+  assert.match((await use(read, 'write_project_file', { path: 'busy.md', text: 'no' })).error, /占用/);
+  read.finish('已读');
+  await read.done;
+  assert.deepEqual(writes().map(w => w.id), [id]);
+  const release = confirmed => center.command('/api/center/release-write', { project, id, confirmed });
+  await assert.rejects(release(false), /确认/);
+  await release(true);
+  await assert.rejects(release(true), /已变化/);
+  store.action(ticket.id, 'claim', { actor: 'Tester' });
+});
+
 test('pure mode sends the original text, resumes only its own session and skips automatic references on retry', async t => {
   const { cwd, store, project, send, command } = setup(t);
   writeFileSync(join(cwd, 'AGENTS.md'), 'Project instructions');
@@ -126,7 +510,7 @@ test('pure mode sends the original text, resumes only its own session and skips 
   const first = await send(prompt, { pure: true });
   assert.deepEqual(first.options.chat, {});
   assert.deepEqual(first.options.tools.map(t => t.name), normal.options.tools.map(t => t.name));
-  assert.deepEqual(first.policy, { cwd, readOnly: false });
+  assert.deepEqual(first.policy, { cwd, readOnly: true });
   assert.equal(first.prompt, prompt);
   first.finish('First answer');
   await first.done;
@@ -159,7 +543,8 @@ test('pure mode can look up tickets and publish a pending draft without injectin
   assert.equal(store.list({ project }).length, 1);
 
   const prompt = '把刚才讨论的方案发到 QuestBoard';
-  const next = await send(prompt, { id: draft.id });
+  await assert.rejects(send(prompt, { id: draft.id }), /草稿已发布或已更新/);
+  const next = await send(prompt, { id: draft.id, draftVersion: command('read', draft).draftVersion });
   assert.equal(next.prompt, prompt);
   const { published } = JSON.parse(next.tool('create_ticket').text);
   next.finish('已发布');
@@ -260,11 +645,18 @@ test('discussion cannot publish, revised draft batch publishes exactly once with
   call.finish('Draft');
   await call.done;
   assert.deepEqual(store.list({ project }), []);
-  const { cards } = command('read', { id }).turns[0];
+  const { turns, draftVersion } = command('read', { id });
+  const { cards } = turns[0];
   cards[0].priority = 'P1';
-  command('edit', { id, turn, cards });
-  const ids = command('publish', { id, turn, actor: '手动发布' });
-  assert.throws(() => command('publish', { id, turn, actor: '再次点击' }), /已发布/);
+  command('edit', { id, turn, cards, draftVersion });
+  cards[0].priority = 'P3';
+  assert.throws(() => command('edit', { id, turn, cards, draftVersion }), { status: 409 });
+  assert.throws(() => command('publish', { id, turn, actor: '旧页面', draftVersion }), { status: 409 });
+  await assert.rejects(send('请发布', { id, draftVersion }), { status: 409 });
+  assert.deepEqual(store.list({ project }), []);
+  const current = command('read', { id }).draftVersion;
+  const ids = command('publish', { id, turn, actor: '手动发布', draftVersion: current });
+  assert.throws(() => command('publish', { id, turn, actor: '再次点击', draftVersion: current }), /已发布/);
   const rows = store.list({ project });
   assert.equal(rows.length, 2);
   assert.deepEqual(rows.find(t => t.id === ids[1]).origin, { chat: id, turn, suggested: [ids[0]] });
@@ -351,7 +743,8 @@ test('invalid batch cannot leave partial work, earlier draft is superseded only 
   const batch = store.chats.batch(c.id);
   batch.cards[1].imageIds = [900];
   store.chats.draft(batch.turn, batch.cards);
-  assert.throws(() => command('publish', { ...revised, actor: '我' }), /图片/);
+  const { draftVersion } = command('read', { id: c.id });
+  assert.throws(() => command('publish', { ...revised, actor: '我', draftVersion }), /图片/);
   assert.deepEqual(store.list({ project }), []);
 });
 

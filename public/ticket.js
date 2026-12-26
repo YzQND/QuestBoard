@@ -278,6 +278,8 @@ function controls(t) {
     ${external(t.provider) ? '' : `<button class="control" data-do="ac-dispatch" data-id="${t.id}">${icon('Bot')}${tr('分派任务', 'Dispatch')}${help('ac-dispatch')}</button>`}
     <button class="primary" data-do="delegate" title="${tr('复制这条需求的接单指令', 'Copy the prompt for this ticket')}">${icon('Copy')}${t.kind === 'setup' ? tr('复制初始化提示词', 'Copy setup prompt') : tr('复制给 Agent', 'Copy for agent')}${help('delegate')}</button>`;
   if (t.status === 'active') {
+    if (t.leaseUntil === null && !t.dispatchStatus)
+      return `<button class="control" data-do="ac-open" data-id="${t.id}">${tr('接单超时，前往控制中心处理', 'Claim expired · Open control center')}</button>`;
     if (t.agent !== s.user || !localStorage.getItem(tokenKey(t)))
       return `<small>${tr('由接单端更新进度和提交成果', 'Only the claimant can update progress or submit work.')}</small>`;
     return `<button class="flat" data-do="release">${tr('释放', 'Release')}</button><button class="control" data-do="heartbeat">${tr('续期', 'Renew')}</button>
@@ -305,7 +307,7 @@ function draw(t) {
     ${t.origin ? `<p><button class="link" data-do="chat" data-id="${t.origin.chat}" data-turn="${t.origin.turn}">${icon('MessagesSquare')}${tr('查看设计对话', 'View design chat')}${help('origin')}</button>
       ${t.origin.suggested.length ? tr(' · 建议前置需求 ', ' · Suggested prerequisites ') + t.origin.suggested.map(ticketNo).join(', ') : ''}</p>` : ''}
     ${editable && !t.version && external(t.provider) ? `<p class="ac-alert">${tr('等待外部 Agent 通过 MCP 接单。要改为看板分派，请编辑需求并切换平台。', 'Waiting for an external agent to claim this ticket via MCP. To dispatch from the board, edit the ticket and change its provider.')}</p>` : ''}
-    ${t.version?.buildPending ? `<p class="ac-alert">${tr('改动已合入，主工程编译尚未通过。此需求仍占用一个 Agent 名额。可在「工程与版本」重试编译，或分派返工修复代码。', 'Merged. The main project build is pending and this ticket still holds an agent slot. Retry the build in Project & versions or dispatch a revision to fix the code.')}</p>` : ''}
+    ${t.version?.buildPending ? `<p class="ac-alert">${tr('改动已合入，主工程编译尚未通过。可在「工程与版本」重试编译，或分派返工修复代码。', 'Merged. The main project build is pending. Retry the build in Project & versions or dispatch a revision to fix the code.')}</p>` : ''}
     ${editable && t.historyDraft ? `<p class="ac-alert">${tr('请在控制中心手动分派冲突协调需求。Agent 交付后，请复核所有差异，独立验证并手动合入。', 'Dispatch this conflict ticket manually in Agent Center. Review every change the agent delivers, verify separately and merge manually.')}</p>` : ''}
     ${t.version?.source ? `<p class="ac-alert">${tr('合并需求 · 关联', 'Merge ticket · Linked to')} <button class="link" data-do="detail" data-id="${t.version.source}">${ticketNo(t.version.source)}</button></p>` : ''}
     ${t.version?.repairTicket ? `<p class="ac-alert">${tr('等待合并协调', 'Awaiting conflict resolution in')} <button class="link" data-do="detail" data-id="${t.version.repairTicket}">${ticketNo(t.version.repairTicket)}</button></p>` : ''}

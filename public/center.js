@@ -145,7 +145,7 @@ function usage({ physical, buildTicket, laneTicket, assetLocks }) {
     ${assetLocks?.length ? lockList(tr('本项目资产锁', 'Project asset locks'), assetLocks) : ''}
   </div>`;
 }
-function summary({ project, settings, providers, paused, reason, active, limit, ueActive, ueLimit, manual, agentSlots }) {
+function summary({ project, settings, providers, paused, reason, active, limit, ueActive, ueLimit, manual, agentSlots, uncertainWrites = [] }) {
   const { mode, cwd, provider } = settings;
   const channel = channelLabel(settings);
   const platform = providers.find(p => p.id === provider)?.name || provider;
@@ -169,10 +169,15 @@ function summary({ project, settings, providers, paused, reason, active, limit, 
     ${slotList(project, agentSlots, active)}
   </section>
   ${reason ? `<p class="ac-alert">${icon('CircleAlert')}${esc(message(reason))}</p>` : ''}
+  ${uncertainWrites.map(w => `<p class="ac-alert">${icon('CircleAlert')}${w.kind === 'build'
+    ? tr('无法确认主工程编译已退出', 'Main build may still be running')
+    : tr('无法确认可写对话已退出', 'Chat may still be writing')} #${w.source}
+    <button class="control" data-do="ac-release-write" data-id="${w.id}">${tr('核对并释放写入占用', 'Review write lock')}</button></p>`).join('')}
   ${pausedProviders.length ? `<p class="ac-alert">${icon('CircleAlert')}${pausedProviders.map(p =>
     esc(p.name) + ' · ' + esc(message(p.paused))).join('<br>')}<br>${tr('处理后重新开启调度可重试暂停的平台。', 'Resolve the issue, then restart scheduling to retry paused providers.')}</p>` : ''}
   ${manual.length ? `<div class="ac-manual"><b>${icon('UserRound')}${tr('手动接单', 'Manual claims')}</b>
-    ${manual.map(t => `<button class="link" data-do="detail" data-id="${t.id}">${ticketNo(t.id)} ${esc(actorLabel(t.agent))}</button>`).join('')}
+    ${manual.map(t => `<button class="link" data-do="detail" data-id="${t.id}">${ticketNo(t.id)} ${esc(actorLabel(t.agent))}</button>
+      ${t.expired ? `<button class="control" data-do="ac-release-expired" data-id="${t.id}" data-revision="${t.revision}">${tr('接单超时，确认释放', 'Expired claim · Review release')}</button>` : ''}`).join('')}
     <span>${cwd ? tr(`手动任务按独占工程和${channel}处理。`, `Manual claims reserve the entire project and the ${channel}.`) : tr('未配置工程，手动任务不计入全局资源调度。', 'Manual claims do not reserve resources until a project folder is set.')}</span></div>` : ''}`;
 }
 
@@ -523,7 +528,7 @@ function limitsForm(projectForm, { project, limit, ueCapacity, agentSlots }) {
       <label>${tr('UE 通道', 'UE slots')} <small>1–16</small>
         <input name="ueLimit" type="number" inputmode="numeric" required min="1" max="16" step="1" value="${ueCapacity}"></label>
     </div>
-    ${Array.isArray(agentSlots) ? `<p>${tr('新派发的独立工作区任务从首次启动到合入及所需的主工程编译成功，持续占用一个 Agent 名额。等待资源或编译失败时保留，人工验收不占用。升级前已派发的任务沿用原规则。', 'New isolated jobs hold one agent slot from first start through merge and any required main build. Resource waits and build failures keep the slot. Manual acceptance uses none. Previously dispatched jobs keep their original rules.')}</p>` : ''}
+    ${Array.isArray(agentSlots) ? `<p>${tr('新派发的独立工作区任务从首次启动到合入及所需的主工程编译成功，持续占用一个 Agent 名额。等待资源或编译失败时保留，人工验收不占用。名额已满时，阻塞交付所需的前置任务可用空闲执行容量，实际并发仍受上限约束。', 'New isolated jobs hold one slot through merge and any required main build. Resource waits and build failures keep the slot. Manual acceptance uses none. Prerequisites of blocked jobs can use idle capacity even when all slots are reserved. The running limit still applies.')}</p>` : ''}
     <p>${tr('只有独立工作区中的 Unreal Engine 任务可并行使用 UE 通道。调低上限只影响后续分配，当前任务继续运行。', 'Only Unreal Engine jobs in isolated workspaces can use UE slots in parallel. Lower limits apply to new allocations. Running jobs continue.')}</p>
     <div class="ac-actions"><span role="status"></span><button type="submit" class="control">${tr('保存并发上限', 'Save limits')}</button></div>
   </form>`);
@@ -614,22 +619,28 @@ function settingsDialog(info, ticket) {
 
 function showPrerequisites(form, entry, info) {
   const field = form.querySelector('#ac-prerequisites');
-  const choices = entry.mayDepend && info.settings.isolated ? info.prerequisites?.filter(t => t.id !== entry.id) : null;
-  field.hidden = !choices?.length;
-  field.open = false;
+  const choices = entry.mayDepend && info.settings.isolated ? info.prerequisites.filter(t => t.id !== entry.id) : [];
+  const previous = entry.dependsOn ?? [];
+  const unavailable = previous.filter(id => !choices.some(t => t.id === id));
+  field.hidden = !choices.length && !previous.length;
+  field.open = !!previous.length;
   field.replaceChildren();
   if (field.hidden) return;
   const queued = new Set(info.jobs.filter(j => j.status === 'queued').map(j => j.ticket));
   field.innerHTML = `<summary>${tr('前置需求（选填）', 'Prerequisites (optional)')} <span></span></summary>
     <p>${tr('最多选 32 项。前置需求全部合入并通过所需编译后才会启动。未派发的前置需求需另行分派。', 'Select up to 32 tickets. This job waits until all have merged and passed required builds. Dispatch any open tickets separately.')}</p>
-    <div>${choices.map(t => `<label class="ac-check">
-      <input type="checkbox" name="dependsOn" value="${t.id}"><span>${ticketNo(t.id)} · ${queued.has(t.id) ? states.queued[0] : statuses[t.status]?.[0] ?? esc(t.status)} · ${esc(ticketText(t.title))}</span>
+    ${previous.length ? `<p>${tr('已勾选上次交付的前置需求，可按本轮目标调整。', 'Prerequisites from the last delivery are selected. Adjust them for this round.')}</p>` : ''}
+    <div>${unavailable.map(id => `<label class="ac-check">
+      <input type="checkbox" name="dependsOn" value="${id}" checked><span>${ticketNo(id)} · ${tr('前置已不可用，请核对后取消勾选或恢复交付。', 'Unavailable. Check this prerequisite before clearing it or restoring its delivery.')}</span>
+    </label>`).join('')}${choices.map(t => `<label class="ac-check">
+      <input type="checkbox" name="dependsOn" value="${t.id}" ${previous.includes(t.id) ? 'checked' : ''}><span>${ticketNo(t.id)} · ${queued.has(t.id) ? states.queued[0] : statuses[t.status]?.[0] ?? esc(t.status)} · ${esc(ticketText(t.title))}</span>
     </label>`).join('')}</div>`;
   field.onchange = () => {
     const selected = [...field.querySelectorAll(':checked')];
     field.querySelector('summary span').textContent = selected.map(el => ticketNo(el.value)).join(' · ');
     for (const option of field.querySelectorAll('input:not(:checked)')) option.disabled = selected.length >= 32;
   };
+  field.onchange();
 }
 
 function dispatchDialog(info, ticket) {
@@ -797,6 +808,23 @@ export async function centerAction(btn) {
   if (btn.dataset.do.startsWith('wb-')) return workAction(btn);
   const action = btn.dataset.do.slice(3);
   const id = Number(btn.dataset.id);
+  if (action === 'release-write') {
+    const write = data?.uncertainWrites?.find(w => w.id === id);
+    if (!write) throw new Error(tr('写入状态已变化，请刷新', 'Write status changed. Refresh the board.'));
+    const form = prompt(action, (write.kind === 'build' ? tr('主工程编译', 'Main build') : tr('可写对话', 'Writable chat')) + ' #' + write.source,
+      tr('请在本机检查并关闭原进程及其子进程。释放后，其他任务可立即写入此工程。', 'Check and close the original process and its children on this computer. Other jobs may write to the project immediately after release.'),
+      tr('已确认停止，释放写入占用', 'Confirmed stopped, release write lock'));
+    form._writeId = id;
+    return;
+  }
+  if (action === 'release-expired') {
+    const form = prompt(action, tr('释放超时接单', 'Release expired claim') + ' · ' + ticketNo(id),
+      tr('请先确认原接单人和外部进程已停止写入。释放后，其他任务可立即使用工程。',
+        'Check that the previous claimant and external processes have stopped writing. Other tasks may start immediately.'),
+      tr('已确认停止，释放工程', 'Confirmed stopped, release project'));
+    form._expired = { ticket: id, revision: Number(btn.dataset.revision), actor: s.user };
+    return;
+  }
   if (action === 'changes') return openCenter(true, undefined, true, 'changes');
   if (action === 'work' || action === 'history') {
     if (panel.open) panel.close();
@@ -833,7 +861,10 @@ export async function centerAction(btn) {
     + (sync || action === 'resume' || action === 'steer' ?
       `<label>${tr('补充说明', 'Instructions')}${action === 'steer' ? '' : tr('（选填）', ' (optional)')}<textarea autofocus name="text" rows="4" maxlength="4000" ${action === 'steer' ? 'required' : ''}></textarea></label>` : ''),
     action === 'handoff' ? tr('已确认停止，释放资源', 'Release resources') : en ? title : '确认' + title);
-  if (id) form.dataset.job = id;
+  if (id) {
+    form.dataset.job = id;
+    form._controlRevision = job.controlRevision;
+  }
   if (sync || action === 'withdraw') form._updatedAt = job.updatedAt;
 }
 
@@ -848,6 +879,8 @@ export async function submitCenter(form, refresh) {
   if (s.project !== project) throw new Error(tr('当前项目已切换，请重新打开此窗口', 'Project changed. Reopen this window.'));
   const fields = new FormData(form);
   const body = { project, ...Object.fromEntries(fields) };
+  if (form._expired) Object.assign(body, form._expired);
+  if (form._writeId) Object.assign(body, { id: form._writeId, confirmed: true });
   if (action === 'limits' || action === 'retention') {
     const values = action === 'limits'
       ? { limit: Number(body.limit), ueLimit: Number(body.ueLimit) }
@@ -875,7 +908,7 @@ export async function submitCenter(form, refresh) {
     body.isolated = form.elements.isolated.checked;
   }
   if (action === 'dispatch') {
-    if (fields.has('dependsOn')) body.dependsOn = fields.getAll('dependsOn').map(Number);
+    if (!form.querySelector('#ac-prerequisites').hidden) body.dependsOn = fields.getAll('dependsOn').map(Number);
     const standards = selectedStandards(form);
     if (standards.length) body.standards = standards;
     if (body.resumeFrom) body.resumeFrom = Number(body.resumeFrom);
@@ -891,6 +924,7 @@ export async function submitCenter(form, refresh) {
     }
   }
   const job = form.dataset.job;
+  if (job) body.controlRevision = form._controlRevision;
   if (form._updatedAt !== undefined) body.updatedAt = form._updatedAt;
   await request(job ? '/jobs/' + job + '/' + (action === 'withdraw' ? 'stop' : action) : '/' + action, body);
   if (!form.isConnected || !panel.open || s.project !== project) return;

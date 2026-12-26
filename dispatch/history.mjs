@@ -37,7 +37,8 @@ export function history(board, q, project, cwd) {
     return { job: v.job, ticket: v.ticket, title, updated: v.updated, merged: v.merged, pinned: !!v.pinned,
       task: { path: v.task.path, name: v.task.name }, acceptedAt, dueAt, retiredAt: v.retiredAt, recycle,
       pending, operation: v.operation, repairOf: v.repair?.ticket, undoneBy: v.undoneBy,
-      canUndo: eligible && !v.undoneBy, canRedo: eligible && !!v.undoneBy };
+      noChanges: v.plan.delta?.length === 0,
+      canUndo: eligible && !v.undoneBy && v.plan.delta?.length !== 0, canRedo: eligible && !!v.undoneBy };
   });
   return { items, retention };
 }
@@ -178,7 +179,7 @@ function selection(q, tx, { project, cwd, mode, ticket, job }) {
       selected.every(v => undo.operation.jobs.includes(v.job)), '该撤销已恢复或关联交付已变化');
     changes = [undo];
   } else {
-    const active = roots.filter(v => !v.undoneBy);
+    const active = roots.filter(v => !v.undoneBy && v.plan.delta?.length !== 0);
     selected = mode === 'job' ? active.filter(v => v.job === job) : mode === 'latest' ? active.slice(0, 1) : active;
     ensure(selected.length, '该交付已撤销或没有已验收的合入记录');
     changes = selected;
@@ -249,11 +250,23 @@ export async function reverseDelivery(board, action, body) {
   for (const [key, entry] of previews) if (entry.expires < Date.now()) previews.delete(key);
   if (action === 'history-preview') {
     const references = selected.versions.filter(v => !v.repair && !selected.operation.jobs.includes(v.job))
-      .map(v => ({ ticket: v.ticket, job: v.job, merged: v.merged, files: v.plan.delta ?? v.files }));
+      .map(v => ({ ticket: v.ticket, job: v.job, merged: v.merged,
+        // Another task may have made the exact same edit first. Use both
+        // manifests for warnings only. Git still determines the reversal.
+        files: [...new Set([...(v.files ?? []), ...(v.plan.delta ?? [])])],
+        dependency: v.dependsOn?.includes(selected.operation.ticket) }));
     const preview = await work('previewReverse', { ...selected.payload, references });
     const related = board.store.control(q => {
       const title = q.db.prepare('SELECT title FROM tickets WHERE id=?');
-      return preview.related.map(v => ({ ...v, title: title.get(v.ticket)?.title ?? '' }));
+      const rows = preview.related.map(v => ({ ...v, title: title.get(v.ticket)?.title ?? '' }));
+      // A no-change review has no merge interval of its own.
+      const reviews = q.db.prepare(`SELECT v.ticket,v.job,t.title FROM versions v JOIN tickets t ON t.id=v.ticket
+        WHERE v.project=? AND v.state='empty' AND t.status IN ('review','done')
+          AND json_extract(v.data,'$.space')=? AND json_extract(v.data,'$.task.targetBranch')=?
+          AND v.job=(SELECT job FROM events WHERE ticket=v.ticket AND action='submit' ORDER BY id DESC LIMIT 1)
+          AND EXISTS (SELECT 1 FROM json_each(v.data,'$.dependsOn') WHERE value=?)`)
+        .all(project, selected.payload.space, selected.payload.targetBranch, selected.operation.ticket);
+      return rows.concat(reviews.map(v => ({ ...v, dependency: true, files: [] })));
     });
     const token = randomUUID();
     if (previews.size >= 32) previews.delete(previews.keys().next().value);
@@ -272,7 +285,12 @@ export async function reverseDelivery(board, action, body) {
   }
   ensure(!saved.preview.conflicts.length, '存在冲突，请人工核对后重新预览');
   const order = board.store.control((q, tx) => {
-    ensure(!board.cacheBusy(q, project),
+    // A fresh waiter can depend on this very redo. It has no checkout or
+    // reservation yet. Rework and repairs can still own the prior delivery.
+    const busy = q.current().some(j => j.project === project && (j.status !== 'queued' ||
+      j.repairOf || q.versions.get(j.id)?.parent || q.versions.failedBuild(j.ticket)));
+    ensure(!busy && !board.active(project) && board.cleaning?.project !== project &&
+      !q.writeBusy(body) && q.versions.lane()?.project !== project && !q.manual().some(j => j.project === project),
       '请等待项目的执行、验证和工作区整理完成后再操作');
     const current = selection(q, tx, body);
     ensure(current.key === saved.key, '交付已变化，请重新预览');

@@ -26,8 +26,8 @@ node agent.mjs <命令> [ID] [选项]
   release ID --token 令牌 [--text 原因]
   submit ID --token 令牌 --text 结果 [--verification 验证记录] [--image 文件]
   comment ID [--text 说明] [--image 文件]
-  accept ID [--revision 版本号]
-  reopen ID --text 返工原因 [--revision 版本号] [--image 本轮参考图]
+  accept ID --revision 版本号
+  reopen ID --text 返工原因 --revision 版本号 [--image 本轮参考图]
 
 领取成功后请保密保存返回的 token，后续可通过 QUESTBOARD_TOKEN 传入。
 claim-next 仅自动领取未指定平台的需求，返回 null 表示暂无匹配需求。长任务请在 leaseUntil（毫秒时间戳）前续期。
@@ -106,7 +106,7 @@ async function run(command, args) {
   if (positionals.length !== Number(needsId)) throw new Error('命令参数数量有误，请使用 --help 查看用法');
   const id = needsId ? positiveId(positionals[0]) : null;
   if (fields.includes('project')) values.project = positiveId(values.project, '--project');
-  if (command === 'edit' || command === 'delete' || values.revision !== undefined)
+  if (['edit', 'delete', 'accept', 'reopen'].includes(command) || values.revision !== undefined)
     values.revision = positiveId(values.revision, '--revision');
   if (values['reopen-reason'] !== undefined) {
     values.reopenReason = values['reopen-reason'];

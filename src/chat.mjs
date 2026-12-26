@@ -1,14 +1,23 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import sharp from 'sharp';
 import { ensure } from '../dispatch/queue.mjs';
 import { readCatalog, selectModel } from '../dispatch/models.mjs';
 import { agentFile, context, documents, entries, compose, projectFolder, reference, instructions } from './chat-context.mjs';
+import { projectTools } from './chat-files.mjs';
 import { chatTools, cardsFor, ticketInfo, publishRequested, imageUrl } from './chat-tools.mjs';
 
 function text(value, max, verbatim = false) {
   ensure(typeof value === 'string' && value.trim() && value.length <= max && !value.includes('\0'), '对话内容为空或过长', 400);
   return verbatim ? value : value.trim();
+}
+
+// Edits replace a whole batch in place, so the turn id alone cannot identify what was reviewed.
+function draftVersion(batch) {
+  if (!batch) return null;
+  const data = [batch.turn ?? batch.id, batch.cards, batch.tickets];
+  return createHash('sha256').update(JSON.stringify(data)).digest('base64url');
 }
 
 function inputsOf({ paths = [], files = [], tickets = [] }) {
@@ -43,11 +52,18 @@ function liveTurn(turn, actor, publish) {
   return task;
 }
 
+// A stop timeout and the normal completion path must observe the same shutdown.
+function closeDriver(task) {
+  if (!task.driver) return true;
+  return task.closing ??= Promise.resolve().then(() => task.driver.close()).then(() => true, () => false);
+}
+
 export class Chat {
   active = new Map();
   catalogs = new Map();
 
-  constructor(store, providers) {
+  constructor(store, providers, onWriteReleased) {
+    this.onWriteReleased = onWriteReleased;
     this.store = store;
     this.history = store.chats;
     this.providers = new Map([...providers].filter(([, provider]) => provider.chat));
@@ -88,8 +104,10 @@ export class Chat {
     const chat = db.thread(project, id);
     const active = this.active.get(id);
     if (action === 'read') {
-      const { remote, cwd, ...info } = chat;
-      return { ...info, turns: db.messages(id), running: active?.turn };
+      const { remote, cwd, projectTools: enabled, ...info } = chat;
+      const turns = db.messages(id);
+      const latest = turns.findLast(t => t.cards.length);
+      return { ...info, turns, draftVersion: draftVersion(latest), running: active?.turn };
     }
     if (action === 'image') {
       const image = db.image(id, body.image);
@@ -106,7 +124,8 @@ export class Chat {
       const cards = action === 'edit' && cardsFor(this.store, chat, body.cards);
       return this.store.control((q, tx) => {
         const latest = db.batch(id);
-        ensure(latest?.turn === turn && !latest.tickets.length, '草稿已发布或已更新');
+        ensure(latest && latest.turn === turn && !latest.tickets.length &&
+          body.draftVersion === draftVersion(latest), '草稿已发布或已更新');
         if (action === 'publish') return db.publish(chat, turn, latest.cards, text(body.actor, 64), tx);
         db.draft(turn, cards);
         return cards;
@@ -141,16 +160,12 @@ export class Chat {
       prompt = text(body.prompt, 20000, true);
       inputs = inputsOf(body);
     }
+    const publish = !retry && publishRequested(prompt);
+    if (publish && (batch || body.draftVersion !== undefined))
+      ensure(body.draftVersion === draftVersion(batch), '草稿已发布或已更新');
     const ctx = projectFolder(this.store, project);
-    const remote = !retry && adapter.resume && chat.cwd === ctx.cwd && chat.remote;
-    const history = !pure && id && !remote && db.messages(id).filter(t => t.id !== retry).slice(-12)
-      .map(t => t.prompt + '\n' + t.answer).join('\n').slice(-32000);
     const refs = new Set(inputs.paths);
-    if (!pure) {
-      for (const path of db.paths(project)) refs.add(path);
-      const agent = !remote && agentFile(ctx.cwd);
-      if (agent) refs.add(agent);
-    }
+    if (!pure) for (const path of db.paths(project)) refs.add(path);
     const paths = [...refs].map(path => reference(ctx.cwd, path));
     const tickets = inputs.tickets.map(id => {
       const ticket = ticketInfo(this.store, project, id);
@@ -159,29 +174,66 @@ export class Chat {
     const sent = this.store.control((q, tx) =>
       db.begin({ project, id, provider, model, effort, pure, actor, prompt, inputs, images }, tx.now));
     chat.id = sent.id;
-    const attachments = db.folder('chat-attachments', chat.id);
-    for (const file of inputs.files) paths.push(join(attachments, file.key));
-    const message = compose({ prompt, inputs, tickets, batch: !pure && !remote && batch, history,
-      paths: adapter.chat.resourceLinks ? [] : paths });
-    const task = liveTurn(sent.turn, actor, !retry && publishRequested(prompt));
+    const task = liveTurn(sent.turn, actor, publish);
     this.active.set(chat.id, task);
-    task.done = this.run(chat, task, ctx, { adapter, remote, model, effort, inputs, message, paths, attachments });
+    task.done = this.run(chat, task, ctx, { adapter, model, effort, inputs, prompt, tickets, batch, paths, retry });
     return { id: sent.id, turn: sent.turn };
   }
 
-  async run(chat, task, ctx, { adapter, remote, model, effort, inputs, message, paths, attachments }) {
+  async run(chat, task, ctx, { adapter, model, effort, inputs, prompt, tickets, batch, paths, retry }) {
     let error = '';
     try {
-      const selected = selectModel(await this.catalog(chat.provider, ctx.cwd), { model, effort }, true);
+      const cancel = Promise.withResolvers();
+      task.cancelCatalog = cancel.resolve;
+      const catalog = await Promise.race([this.catalog(chat.provider, ctx.cwd), cancel.promise]);
+      task.cancelCatalog = null;
       if (task.stopped) return;
-      const cwd = ctx.cwd || this.history.folder('chat-workspaces', chat.id);
-      if (!ctx.cwd) mkdirSync(cwd, { recursive: true });
+      const selected = selectModel(catalog, { model, effort }, true);
+      ensure(projectFolder(this.store, chat.project).cwd === ctx.cwd, '工程目录已变化，请重新发送');
+      // Native writers cannot be downgraded mid-turn. Admit only one, after
+      // model discovery, and release it only once the platform process exits.
+      const network = !ctx.cwd || this.store.control(q => {
+        if (adapter.chatNativeWrite && q.canWriteChat(chat.project, ctx.cwd)) {
+          task.write = q.holdWrite(chat.project, 'chat', task.turn, ctx.cwd);
+        }
+        return q.settings(chat.project).network;
+      });
+      const protectedMain = !!ctx.cwd && !task.write;
+      const isolated = protectedMain && (adapter.chat.isolated || !adapter.chatReadOnly);
+      const cwd = isolated ? this.history.folder('chat-scratch', chat.id)
+        : ctx.cwd || this.history.folder('chat-workspaces', chat.id);
+      if (cwd !== ctx.cwd) mkdirSync(cwd, { recursive: true });
+
+      // Version 1 used scratch for ACP. A loaded session must never keep the
+      // previous working directory on a switch between scratch and main.
+      const toolVersion = ctx.cwd && adapter.chat.isolated && !isolated ? 2 : 1;
+      const changed = ctx.cwd && chat.remote && chat.projectTools !== toolVersion;
+      const remote = !retry && !changed && adapter.resume && chat.cwd === ctx.cwd && chat.remote;
+      if (changed) task.emit('status', chat.pure
+        ? '文件权限已更新，已新开平台会话。纯净模式不会自动重发旧消息。'
+        : '工作区已切换，已带上最近的讨论文字。需要继续看图时请重新附图。');
+      const history = !chat.pure && !remote && this.history.messages(chat.id)
+        .filter(t => t.id !== retry && t.id !== task.turn).slice(-12)
+        .map(t => t.prompt + '\n' + t.answer).join('\n').slice(-32000);
+      const agent = !chat.pure && !remote && agentFile(ctx.cwd);
+      if (agent) {
+        const file = reference(ctx.cwd, agent);
+        if (!paths.includes(file)) paths.push(file);
+      }
+      const attachments = this.history.folder('chat-attachments', chat.id);
+      const relativeRefs = isolated && !adapter.chatNativeWrite;
+      const projectRefs = relativeRefs ? paths.splice(0).map(file => relative(ctx.cwd, file)) : [];
+      for (const file of inputs.files) paths.push(join(attachments, file.key));
+      const message = compose({ prompt, inputs, tickets, batch: !chat.pure && !remote && batch, history,
+        paths: relativeRefs ? projectRefs : adapter.chat.resourceLinks ? [] : paths });
       const tools = chatTools(this.store, chat, task);
-      const options = chat.pure ? {} : { instructions: instructions(ctx) };
+      if (ctx.cwd) tools.push(...projectTools(this.store, ctx, task));
+      const options = chat.pure ? {} : { instructions: instructions(ctx, protectedMain) };
       if (existsSync(attachments)) options.attachments = attachments;
       const driver = task.driver = await adapter.create({ cwd, ...selected, tools, chat: options });
       if (task.stopped) return;
-      const opts = { cwd, readOnly: false };
+      const opts = { cwd, readOnly: protectedMain && !!adapter.chatReadOnly,
+        ...(adapter.chatNativeWrite && { permissions: { network } }) };
       const session = task.session = await (remote ? driver.resume({ ...opts, id: remote }) : driver.open(opts));
       if (task.stopped) return;
       const images = inputs.images.map(f => imageUrl(this.history.image(chat.id, f.id)));
@@ -189,16 +241,21 @@ export class Chat {
       if (result.status === 'interrupted') task.stopped = true;
       if (!task.stopped) {
         task.answer = result.answer || task.answer;
-        ensure(task.answer || task.cards, '平台没有返回回复，请检查登录与可用模型');
-        this.history.saveSession(chat.id, session.id, ctx.cwd);
+        ensure(task.answer || task.cards, result.notice || '平台未返回回复或需求卡，请查看工作过程');
+        this.history.saveSession(chat.id, session.id, ctx.cwd, toolVersion);
       }
     } catch (e) {
       error = e.safe || e.status ? e.message : '对话启动失败，请检查平台连接和工程目录';
     } finally {
       clearTimeout(task.timer);
-      await task.driver?.close().catch(() => { error ||= '平台连接未正常关闭'; });
-      this.history.finish(task.turn, task.answer, task.steps, task.stopped ? '已停止生成' : error);
+      if (task.stopped) error = '已停止生成';
+      task.stopped = true; // Revoke tool calls before waiting for the driver to exit.
+      const closed = await closeDriver(task);
+      if (task.write) this.store.control(q => q.finishWrite(task.write, !closed));
+      if (!closed) error = task.write ? '平台连接未正常关闭，请确认原进程已停止后在控制中心解除写入占用' : '平台连接未正常关闭';
+      this.history.finish(task.turn, task.answer, task.steps, error);
       this.active.delete(chat.id);
+      if (task.write && closed) this.onWriteReleased?.();
       task.emit('end');
     }
   }
@@ -220,8 +277,9 @@ export class Chat {
   stop(task) {
     if (task.stopped) return;
     task.stopped = true;
+    if (task.cancelCatalog) return task.cancelCatalog();
     task.session?.interrupt().catch(() => {});
-    task.timer = setTimeout(() => task.driver?.close().catch(() => {}), 3000);
+    task.timer = setTimeout(() => closeDriver(task), 3000);
   }
 
   async close() {

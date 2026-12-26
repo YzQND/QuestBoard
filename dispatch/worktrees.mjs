@@ -27,6 +27,27 @@ export function mainRepo(cwd) {
   return git;
 }
 
+// Git also applies merge.default to paths with no explicit merge attribute.
+export function mergeAttributes(git, paths, ...extra) {
+  const attrs = records(git(['check-attr', '-z', '--stdin', 'merge', ...extra], paths.join('\0') + '\0'));
+  const fallback = git(['config', '--get', 'merge.default'], undefined, undefined, true).trim();
+  if (fallback) {
+    for (let i = 2; i < attrs.length; i += 3 * (extra.length + 1))
+      if (attrs[i] === 'unspecified') attrs[i] = fallback;
+  }
+  return attrs;
+}
+
+// A local draft stays in the producer's checkout. Never stage or stash it,
+// and require a clean index and disjoint paths before advancing that checkout.
+export function mainReady({ dirty, staged, ignored }, delta = []) {
+  if (staged.length || ignored.length) return false;
+  if (!dirty.length) return true;
+  const targets = delta.map(key);
+  return dirty.every(file => /^docs\//i.test(file) && !/\/(?:\.gitattributes|\.gitignore)$/i.test(file) &&
+    !targets.some(path => overlap(path, key(file))));
+}
+
 export function audit(git) {
   const state = status(git, { light: true });
   check(!state.ignored.length, '请先关闭稀疏检出与跳过检查的索引标记');
@@ -48,7 +69,7 @@ export function inspect({ cwd }) {
 
 function folder(cwd, space, name) {
   const dir = area(cwd, space);
-  if (!existsSync(dir)) mkdirSync(dir);
+  mkdirSync(dir, { recursive: true });
   check(lstatSync(dir).isDirectory() && same(realpathSync.native(dir), dir), '工作区根目录已被替换');
   const path = join(dir, name);
   if (existsSync(path)) check(same(realpathSync.native(path), path), '工作区不能经过联接');
@@ -75,10 +96,32 @@ function checkBase(git, branch, head, task, repair) {
   if (task || repair) requireAncestor(git, repair?.target ?? task.base, head);
 }
 
-export function openTask({ cwd, space, job, previous, repair, standards }) {
+// Check the task's actual base, not just the board status. A single walk
+// covers all prerequisite commits, including merges on non-first parents.
+export function checkPrerequisites(git, requirements, branch, head, withdraw) {
+  if (!requirements?.length) return;
+  const missing = requirements.find(r => !r.commitId || r.branch !== branch);
+  if (missing) refuse('前置需求 #' + missing.ticket + ' 已失效或属于其他分支，请核对后重新组合或重新分派',
+    missing.commitId ? 'dependency' : 'awaitDependency');
+  const commits = [...new Set(requirements.map(r => oid(r.commitId)))].filter(id => id !== head);
+  if (commits.length && git(['rev-list', '-1', ...commits, '--not', oid(head), '--']).trim()) {
+    if (withdraw) refuse('原工作区不包含最新前置交付。请在「工程与版本」撤回' + withdraw +
+      '，保留原分支，再从主线重新分派。', 'dependency');
+    refuse('当前工作区基准不包含所有前置交付，请核对目标分支和前置版本后重新组合或重新分派', 'dependency');
+  }
+}
+
+export function openTask(options) {
+  return openPhaseTask(options).task;
+}
+
+// The opening audit and the first phase run synchronously in the same worker.
+export function openPhaseTask({ cwd, space, job, previous, repair, standards, requirements }) {
   const git = mainRepo(cwd);
   const { head, branch, dirty } = previous ? status(git, { light: true }) : audit(git);
   checkBase(git, branch, head, previous, repair);
+  checkPrerequisites(git, requirements, branch, previous?.head ?? repair?.seed ?? head,
+    repair ? '原需求 #' + repair.ticket + ' 的交付' : previous && '旧交付');
   let task = previous;
   if (!task) {
     const start = repair ? oid(repair.seed) : head;
@@ -92,12 +135,13 @@ export function openTask({ cwd, space, job, previous, repair, standards }) {
     task = { path, name, head: start, base: repair ? repair.target : start, targetBranch: branch };
   }
   const linked = taskRepo(cwd, task);
-  check(!status(linked, { light: true }).dirty.length, '待恢复的任务目录存在外部修改，请先处理');
+  const state = status(linked, { light: true });
+  check(!state.dirty.length, '待恢复的任务目录存在外部修改，请先处理');
   for (const { path, name } of standards) {
     check(!dirty.includes(path), '请先提交选用的制作标准「' + name + '」');
     checkStandard(cwd, task.path, path, name);
   }
-  return task;
+  return { task, git: linked, state };
 }
 
 export function checkStandard(cwd, path, file, name) {
@@ -110,6 +154,22 @@ export function taskRepo(cwd, task) {
   const git = repository(task.path, cwd);
   check(refOf(git) === task.name && headOf(git) === task.head, '任务分支或版本已被外部修改，保留现场');
   return git;
+}
+
+// Resume after the task ref moved but SQLite never received the frozen tip.
+// An ordinary commit, a reset, or an additional child is not that receipt.
+export function frozenTask(cwd, task, freeze) {
+  const git = repository(task.path, cwd);
+  const head = headOf(git);
+  if (head === task.head) return;
+  const receipt = git(['reflog', '-1', '--format=%H %P %gs', 'HEAD']).trim();
+  check(refOf(git) === task.name && receipt === head + ' ' + task.head + ' QuestBoard freeze ' + freeze,
+    '任务分支或版本已被外部修改，保留现场');
+  const state = status(git, { light: true });
+  check(state.head === head && !state.dirty.length && !state.ignored.length, '冻结后任务目录有改动，请人工核对');
+  const files = manifest(task.path, changed(git, task.head, head));
+  checkAssetBase(cwd, task, files);
+  return { head, files };
 }
 
 export function checkAssetBase(cwd, task, files) {
@@ -233,16 +293,20 @@ function checkScope(delta, allowed) {
 
 const scopeOf = (files, repair) => new Set([...files, ...(repair?.files ?? []), ...(repair?.conflicts ?? [])]);
 
-export function plan({ cwd, space, id, ticket, task, tip, repair, files, operation }) {
+export function plan({ cwd, space, id, ticket, task, tip, repair, files, operation, requirements }) {
   const git = mainRepo(cwd);
   const target = headOf(git);
   if (operation) check(target === task.base && (!operation.resolve ||
     (operation.resolve.head === target && operation.resolve.branch === task.targetBranch)),
     '主线已变化，请撤回本次交付并重新预览撤销或恢复');
   checkBase(git, refOf(git), target, task, repair);
+  checkPrerequisites(git, requirements, task.targetBranch, target);
   check(git(['rev-parse', '--verify', 'refs/heads/' + task.name]).trim() === oid(tip), '已交付的任务分支发生变化');
   requireAncestor(git, task.head, tip);
   const base = oid(git(['merge-base', target, tip]).trim());
+  // The delivery already reached main outside the board. Never invent a
+  // second, empty merge or claim that its original change set was verified.
+  check(base !== tip, '任务提交已进入目标分支，请核对主线后撤回交付并从主线重新分派');
   const history = git(['log', '--first-parent', '-n', '24', '--format=%H %s', base + '..' + target])
     .trim().slice(0, 6000);
   const touched = new Set(changed(git, base, target).map(key));
@@ -251,6 +315,14 @@ export function plan({ cwd, space, id, ticket, task, tip, repair, files, operati
   check(!assets.length, '两边都修改了二进制资产，需制作人选择版本，禁止自动覆盖：' + assets.slice(0, 4).join('、'));
   let candidate = tip, conflicts = [];
   if (target !== base) {
+    // A built-in union driver can silently combine two conflicting lines.
+    const shared = [...allowed].filter(path => touched.has(key(path)));
+    if (shared.length) {
+      const attrs = mergeAttributes(git, shared);
+      for (let i = 0; i < shared.length; i++) {
+        check(attrs[3 * i + 2] !== 'union', '文件使用 union 合并规则，请人工检查双方改动：' + shared[i]);
+      }
+    }
     // Avoid silently following a rename to a path the writer did not own.
     const out = git(['merge-tree', '--write-tree', '-z', '--messages', '-Xno-renames', target, tip], undefined, undefined, true);
     const conflict = git.lastStatus === 1;
@@ -312,22 +384,27 @@ export function advancedTarget({ cwd, task, plan }) {
   return git.lastStatus === 0 ? head : undefined;
 }
 
-function checkTarget(git, head, target) {
+function checkTarget(git, head, plan) {
+  const target = plan.externalHead ?? plan.target;
   if (head === target) return;
   // Rebuild only on the original branch moving forward. Never follow a reset.
   git(['merge-base', '--is-ancestor', oid(target), oid(head)], undefined, undefined, true);
   check(git.lastStatus === 0, '主线已变化，历史已改写，请核对目标分支');
+  // Keep the original interval for an explicit external-merge comparison.
+  git(['merge-base', '--is-ancestor', oid(plan.tip), head], undefined, undefined, true);
+  check(git.lastStatus === 1, '此提交已进入目标分支，请重新组合并验证外部合入结果');
   refuse('主线已变化，请重新组合并验证', 'retarget');
 }
 
-function assertTarget(git, task, target) {
+function assertTarget(git, task, plan) {
   check(refOf(git) === task.targetBranch, '正式工程分支已切换');
-  checkTarget(git, headOf(git), target);
+  checkTarget(git, headOf(git), plan);
 }
 
-export function loadVerification({ cwd, space, task, plan }) {
+export function loadVerification({ cwd, space, task, plan, requirements }) {
   const git = mainRepo(cwd);
-  assertTarget(git, task, plan.target);
+  assertTarget(git, task, plan);
+  checkPrerequisites(git, requirements, task.targetBranch, plan.target);
   const path = folder(cwd, space, 'verify');
   if (!existsSync(path)) createTree(git, path, plan.candidate);
   else {
@@ -336,28 +413,44 @@ export function loadVerification({ cwd, space, task, plan }) {
       undefined, undefined, false, 15 * 60 * 1000);
   }
   checkoutState(path, cwd, plan.candidate);
-  assertTarget(git, task, plan.target);
+  assertTarget(git, task, plan);
   return path;
 }
 
 export function confirmVerification({ cwd, space, task, plan }) {
   checkoutState(folder(cwd, space, 'verify'), cwd, plan.candidate);
-  assertTarget(mainRepo(cwd), task, plan.target);
+  assertTarget(mainRepo(cwd), task, plan);
 }
 
-export function publish({ cwd, task, plan, files, repair, operation, evidence, engineProfile }) {
+export function publish({ cwd, task, plan, files, repair, operation, evidence, requirements, interrupted, engineProfile }) {
   const git = mainRepo(cwd);
   const { target, tip, candidate, conflicts } = plan;
   check(!conflicts.length && evidence?.candidate === oid(candidate) && evidence?.target === oid(target),
     '该版本尚未验证，不能合入');
-  check(git(['rev-parse', '--verify', 'refs/heads/' + task.name]).trim() === oid(tip), '任务分支已变化，请重新核对');
   const state = status(git, { light: true });
-  check(!state.ignored.length && !state.dirty.length, '正式工程有本地改动或隐藏的索引项，已暂停合入，不会修改或暂存这些文件');
+  const delta = plan.delta ?? files;
+  check(mainReady(state, delta), '正式工程有本地改动或隐藏的索引项，已暂停合入，不会修改或暂存这些文件');
   checkBase(git, state.branch, target, task, repair);
-  // If the process stopped after fast-forward but before SQLite persisted the
-  // receipt, retrying the same approved candidate only reconciles that receipt.
-  if (state.head === candidate) return candidate;
-  checkTarget(git, state.head, target);
+  // A later producer commit may have advanced the branch before the receipt
+  // was saved. Only the approved candidate on the first-parent chain counts.
+  // Return the live HEAD for the build, keeping the original candidate in history.
+  if (plan.externalHead) {
+    check(state.head === plan.externalHead, '外部合入后主线已变化，请重新组合并验证');
+    checkPrerequisites(git, requirements, state.branch, target);
+    return state.head;
+  }
+  if (state.head === candidate) {
+    // A producer may have advanced an approved delivery while an input was
+    // reopened. Only an interrupted board publication already owns a receipt.
+    if (!interrupted) checkPrerequisites(git, requirements, state.branch, target);
+    return candidate;
+  }
+  if (interrupted && state.head !== target &&
+      git(['rev-list', '--first-parent', oid(target) + '..' + state.head]).trim().split('\n').includes(candidate))
+    return state.head;
+  checkTarget(git, state.head, plan);
+  check(git(['rev-parse', '--verify', 'refs/heads/' + task.name]).trim() === oid(tip), '任务分支已变化，请重新核对');
+  checkPrerequisites(git, requirements, state.branch, state.head);
   const changes = plainChanges(git, target, candidate);
   checkScope(changes.map(change => change.file), scopeOf(files, repair));
   checkMarkers(git, target, candidate, repair || operation?.resolve);
@@ -372,7 +465,7 @@ export function publish({ cwd, task, plan, files, repair, operation, evidence, e
   checkCheckoutAccess(cwd, existing, { engineProfile });
   const locks = ['index.lock', 'HEAD.lock', 'refs/heads/' + state.branch + '.lock'];
   if (locks.some(file => existsSync(join(git.dir, file)))) refuse('Git 仓库正被占用，请等待其他 Git 操作结束后重试', 'retry');
-  assertTarget(git, task, target);
+  assertTarget(git, task, plan);
   let failed;
   try {
     git(['merge', '--ff-only', '--no-overwrite-ignore', '--no-autostash', '--no-edit', candidate], undefined, undefined, false, 900000);
@@ -382,15 +475,16 @@ export function publish({ cwd, task, plan, files, repair, operation, evidence, e
 
   // Another process can still reopen a file after the probe. Never reset the
   // worktree: even a change inside the delivery may belong to the producer.
-  const after = status(git, { light: true });
-  if (after.dirty.length || after.ignored.length) {
+  let after;
+  try { after = status(git, { light: true }); }
+  catch (error) { throw Object.assign(error, { recovery: 'uncertain' }); }
+  if (!mainReady(after, delta)) {
     refuse('合入后检查发现正式工程有 ' + (after.dirty.length + after.ignored.length) +
-      ' 处本地变更或索引异常，可能已写入部分文件。请先与候选 ' + candidate.slice(0, 10) + ' 核对，勿直接提交或丢弃。');
+      ' 处本地变更或索引异常，可能已写入部分文件。请先与候选 ' + candidate.slice(0, 10) + ' 核对，勿直接提交或丢弃。', 'uncertain');
   }
   if (failed && after.head === target && after.branch === task.targetBranch) throw failed;
-  check(after.head === candidate && after.branch === task.targetBranch, failed
-    ? 'Git 快进合入失败，请检查正式工程的文件占用、写入权限、磁盘空间和分支状态。'
-    : '正式分支或提交号未能确认，需人工检查');
+  if (after.head !== candidate || after.branch !== task.targetBranch)
+    refuse('合入后正式分支或提交号未能确认，请核对后重试合入', 'uncertain');
   return candidate;
 }
 

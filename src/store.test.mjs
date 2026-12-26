@@ -184,6 +184,30 @@ test('only current lease can submit, retried work retains its earlier evidence',
   assert.ok(!JSON.stringify([update, review, reopened, db.get(id), db.list({ project })]).includes(token));
 });
 
+test('bound manual claims lose credentials on expiry but keep the checkout until confirmed stopped', t => {
+  const { db, create, advance, project } = fixture(t);
+  db.control(q => q.save(project, { provider: 'demo', model: '', mode: 'manual', cwd: tmpdir(), engine: 'generic' }));
+  const { id } = create();
+  const actor = 'slow';
+  const claim = db.claimNext({ project, actor });
+  const release = revision => db.releaseExpired({ project, ticket: id, revision, actor: 'QA' });
+  assert.throws(() => release(claim.revision), { status: 409 });
+  advance(60);
+  assert.throws(() => db.action(id, 'submit', { actor, token: claim.token, text: '迟到' }), { status: 403 });
+  const expired = db.get(id);
+  assert.equal(expired.status, 'active');
+  assert.equal(expired.leaseUntil, null);
+  create();
+  assert.equal(db.claimNext({ project, actor: 'next' }), null);
+  advance(61);
+  assert.equal(db.get(id).revision, expired.revision);
+  assert.throws(() => release(claim.revision), { status: 409 });
+  release(expired.revision);
+  assert.equal(db.get(id).status, 'open');
+  assert.equal(db.claimNext({ project, actor: 'next' }).id, id);
+  assert.throws(() => release(expired.revision), { status: 409 });
+});
+
 test('heartbeat and progress renew the lease, timeout returns work once', (t) => {
   const { db, create, advance, project } = fixture(t);
   const { id } = create();

@@ -27,7 +27,7 @@ const center = new Center(store, providers, validators, external, builders);
 center.port = port;
 const updates = new Updates(profile, () =>
   center.runners.size || center.workshop.inflight.size || server.chat.active.size ||
-  store.control(q => q.current().some(j => busy.includes(j.status)) || q.manual().length || q.versions.lane()));
+  store.control(q => q.current().some(j => busy.includes(j.status)) || q.manual().length || q.versions.lane() || q.writeFolders().length));
 updates.installing = !!process.send && process.argv.includes('--trial');
 updates.draining = updates.installing;
 profile.update = updates;

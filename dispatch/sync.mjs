@@ -6,7 +6,7 @@ import { dirname, join, relative, sep } from 'node:path';
 import { checkCheckoutAccess } from './checkout-access.mjs';
 import { hash, manifest, records, refuse, status } from './git.mjs';
 import { asset, key, overlap, scopes } from './resources.mjs';
-import { area, audit, checkMarkers, checkStandard, mainRepo, taskRepo } from './worktrees.mjs';
+import { area, audit, checkMarkers, checkStandard, mainReady, mainRepo, mergeAttributes, taskRepo } from './worktrees.mjs';
 
 const check = (ok, message) => { if (!ok) refuse(message); };
 const inspect = path => lstatSync(path, { bigint: true, throwIfNoEntry: false });
@@ -38,7 +38,7 @@ function temporary(root, task) {
   let dir = root;
   for (const name of ['sync-backups', 'job-' + task.name.split('/').at(-1)]) {
     dir = join(dir, name);
-    if (!inspect(dir)) mkdirSync(dir, { mode: 0o700 });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     check(inspect(dir)?.isDirectory() && real(dir) && !existsSync(join(dir, '.git')), '同步备份目录不安全');
   }
   const backup = mkdtempSync(join(dir, 'sync-'));
@@ -80,8 +80,7 @@ function textFile(path, name) {
 
 function validateOverlap(local, shared) {
   if (!shared.length) return;
-  const attrs = records(local(['check-attr', '-z', '--stdin', 'merge', 'diff', 'filter', 'working-tree-encoding'],
-    input(shared.map(f => f.name))));
+  const attrs = mergeAttributes(local, shared.map(f => f.name), 'diff', 'filter', 'working-tree-encoding');
   for (const [i, f] of shared.entries()) {
     const values = attrs.slice(i * 12, i * 12 + 12);
     check(!asset(f.name) && f.plain && f.type === 'M' && f.before !== 'deleted' &&
@@ -133,7 +132,7 @@ export function checkResolved(git, task, paths) {
 function confirmMain(main, task, head) {
   const current = status(main, light);
   check(current.branch === task.targetBranch && current.head === head, '正式工程分支或版本已变化');
-  check(!current.dirty.length && !current.ignored.length, '正式工程有本地改动或隐藏索引，请先处理');
+  check(mainReady(current), '正式工程有本地改动或隐藏索引，请先处理');
 }
 
 function savePending(backup, task, head, pending, merged) {

@@ -1,15 +1,14 @@
 import { assetBlockers, assetWait } from './versions.mjs';
-import { conflict } from './resources.mjs';
-import { channelLabel, legacyChannel, sameChannel } from './engines.mjs';
+import { channelConflict, chatConflict, conflict } from './resources.mjs';
+import { channelLabel, legacyChannel } from './engines.mjs';
 
 export const desired = job => job.request ? { ...job, ...job.request } : job;
 
-// Only persistent asset owners can form a hold-and-wait cycle here.
-// UE, paths and the build lease have already been returned on a phase switch.
+// A phase may retain an isolated asset or an unfinished shared file.
 export function assetCycle(jobs, locks) {
   if (locks.length < 2) return;
   const owners = new Set(locks.map(lock => lock.ticket));
-  const waiting = jobs.filter(j => j.isolated && (j.request || j.status === 'queued') &&
+  const waiting = jobs.filter(j => (j.request || j.status === 'queued') &&
     (owners.has(j.ticket) || owners.has(j.repairOf)));
   const nodes = new Map();
   for (const job of waiting) {
@@ -47,8 +46,20 @@ export function breakCycle(q, jobs, locks, now) {
     JSON.stringify(tickets), hold ? null : JSON.stringify({ paths: [], ue: false, exclusive: false,
       replan: true, reason: message }), last.id);
   if (hold) q.update(last, 'held', message + '，请缩小申请范围后继续', now);
-  else q.log(last.id, 'resource', message + '，原会话将只读重新规划一次', now);
+  else {
+    q.bumpControl(last.id);
+    q.log(last.id, 'resource', message + '，原会话将只读重新规划一次', now);
+  }
   return true;
+}
+
+// A verifier yields only to a phase the scheduler can actually grant.
+export function resourceState(q, stopped, jobs = q.current(), manual = q.manual(), shared = q.sharedLocks(jobs)) {
+  const occupying = jobs.filter(j => j.status !== 'queued' && !j.request).concat(manual.filter(j => j.cwd));
+  return { manual, jobs, occupying, ...q.capacity(jobs, manual),
+    editors: occupying.filter(j => j.ue && legacyChannel(j)).length,
+    locks: q.versions.allLocks().concat(shared), writing: q.fileWrites,
+    writeFolders: q.writeFolders(), building: q.buildBusy(), stopped };
 }
 
 // The scheduler and the control center use the same admission decision.
@@ -60,19 +71,27 @@ export function waiting(job, state) {
     reason ||= message;
     if (ticket) blockers.add(ticket);
   }
-  const pending = state.dependencies.get(job.id);
+  const pending = job.request ? null : state.dependencies.get(job.id);
   if (pending) {
     reason = '等待前置交付或主工程编译完成 · #' + pending.join('、#');
     for (const id of pending) blockers.add(id);
   }
   if (state.stopped.has(job.provider)) block(state.stopped.get(job.provider));
   const lane = state.lane;
-  if (lane && ((target.ue && sameChannel(target, lane)) ||
+  if (lane && (channelConflict(target, lane) ||
       ((target.exclusive || lane.state === 'publishing') && target.project === lane.project)))
     block(channelLabel(target) + '正在验证交付 #' + lane.ticket, lane.ticket);
+  // A new branch changes what an in-flight producer may write to main.
+  // Existing private phases do not need the checkout again.
+  const startingBranch = job.isolated && job.status === 'queued' && chatConflict({ cwd: job.cwd }, state.writeFolders ?? []);
+  if (startingBranch || chatConflict(target, state.writeFolders ?? []) || (target.ue && state.building && legacyChannel(target)))
+    block('等待对话或编译结束后写入工程');
   if (state.writing.has(job.project)) block('正在处理人工变更');
   const retained = assetBlockers(target, state.locks);
   if (retained.length) {
+    const cycle = retained.find(lock => !lock.cwd && state.needsJob?.(lock.ticket, job));
+    if (cycle) reason ||= '资产循环等待 · #' + cycle.ticket + ' 依赖本需求并保留 ' + cycle.path +
+      '，请缩小申请范围或撤回相关交付';
     reason ||= assetWait(target, retained);
     for (const lock of retained) blockers.add(lock.ticket);
   }
@@ -101,13 +120,17 @@ export function dependencies(q, jobs, slots) {
   const result = new Map();
   const ready = new Map(), barriers = new Map();
   for (const job of jobs) {
-    if (job.status !== 'queued' || !job.isolated || job.repairOf || slots.has(job.slotOwner)) continue;
+    if (job.status !== 'queued' || !job.isolated) continue;
     const pending = job.dependsOn.filter(id => {
       if (!ready.has(id)) ready.set(id, q.versions.satisfied(id));
       return !ready.get(id);
     });
-    if (!barriers.has(job.project)) barriers.set(job.project, q.versions.startBarriers(job.project));
-    for (const id of barriers.get(job.project)) if (!pending.includes(id)) pending.push(id);
+    // A reserved rework or repair can continue through the build barrier,
+    // but still needs its original prerequisites before opening the checkout.
+    if (!job.repairOf && !slots.has(job.slotOwner)) {
+      if (!barriers.has(job.project)) barriers.set(job.project, q.versions.startBarriers(job.project));
+      for (const id of barriers.get(job.project)) if (id !== job.ticket && !pending.includes(id)) pending.push(id);
+    }
     if (pending.length) result.set(job.id, pending);
   }
   return result;

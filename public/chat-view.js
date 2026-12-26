@@ -62,9 +62,10 @@ export function layout() {
         </div>
       </div>
       <div class="chat-footnote">
-        ${icon('Folder', 14)}<span id="chat-root"></span>
-        ${icon('SquarePen', 14)}<span id="chat-access"></span>
-        <span class="spacer"></span><span>${tr('Shift + Enter 换行', 'Shift + Enter for a new line')}</span>
+        <span class="chat-folder">${icon('Folder', 14)}<span id="chat-root"></span></span>
+        <span class="chat-permission">${icon('SquarePen', 14)}<span id="chat-access" role="status"></span></span>
+        <span id="chat-commit" hidden>${tr('请在「本地变更」手动提交', 'Commit manually in Local changes')}</span>
+        <span class="chat-shortcut">${tr('Shift + Enter 换行', 'Shift + Enter for a new line')}</span>
       </div>
       <div id="chat-warning" role="alert" hidden></div>
     </div>
@@ -106,6 +107,9 @@ export function welcome(pure) {
 }
 
 const tools = {
+  list_project_files: tr('浏览工程目录', 'Browse project files'),
+  read_project_file: tr('读取工程文件', 'Read project file'),
+  write_project_file: tr('写入工程文件', 'Write project file'),
   list_tickets: tr('搜索已有需求', 'Search tickets'), get_ticket: tr('查看需求', 'Read ticket'),
   draft_ticket: tr('整理需求草稿', 'Draft tickets'),
   create_ticket: tr('请求发布需求', 'Request publication'),

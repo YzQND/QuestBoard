@@ -17,7 +17,7 @@ const validId = id => typeof id === 'string' && id.trim() && id.length <= 1024 &
 
 const absolute = path => typeof path === 'string' && isAbsolute(path) &&
   (process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(path));
-const kinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think']);
+const writes = new Set(['edit', 'delete', 'move']);
 const denied = { outcome: 'cancelled' };
 
 // ACP locations are hints, not a sandbox. Reject conflicting reported paths
@@ -44,7 +44,7 @@ export function acpAdapter({ name, command, args = [], mcpOnly, resume = false, 
   const launch = { command, args: [...args] };
   const agy = /(?:^|[\\/])agy(?:\.exe)?$/i.test(command);
   const chatSupport = agy && {
-    resourceLinks: true,
+    resourceLinks: true, isolated: true,
     async catalog() {
       const { stdout } = await promisify(execFile)(command, ['models'], {
         windowsHide: true, cwd: import.meta.dirname, timeout: 30000,
@@ -58,12 +58,12 @@ export function acpAdapter({ name, command, args = [], mcpOnly, resume = false, 
     },
   };
   return {
-    name, limit, resume, chat: chatSupport, tools: true, nativeTools: true,
+    name, limit, resume, chat: chatSupport, chatReadOnly: agy, chatNativeWrite: agy, tools: true, nativeTools: true,
     phases: false, steer: false, interrupt: true, images: true, extraRoots: true,
     create({ cwd, tools, model, effort, fetched, mcpPort, chat }) {
       if (chat) {
         if (!agy || effort) throw fault('该 ACP 配置不支持对话');
-        const args = ['acp', '--disable-telemetry', '--sandbox', '--include-default-customizations=false'];
+        const args = launch.args.length ? [...launch.args] : ['acp', '--disable-telemetry'];
         if (chat.attachments) args.push('--add-dir', chat.attachments);
         return resilient({ command, args, chat, model }, cwd, tools, resume);
       }
@@ -137,7 +137,7 @@ function resilient(launch, cwd, tools, resume, fetched) {
 
 // One stdio process per turn, with at most one outbound request pending.
 export function acpDriver(launch, cwd, tools, resume, fetched) {
-  let transport, bridge, pending, closed, failed, sessionId, lastMessage, roots, network;
+  let transport, bridge, pending, closed, failed, sessionId, lastMessage, roots, network, protectedMain, refusal;
   let sequence = 0, cancelled = false, started = false, answer = '';
   let activity = false, agy = false, diagnostic, spawned, stream;
   function issue(reason) {
@@ -177,9 +177,10 @@ export function acpDriver(launch, cwd, tools, resume, fetched) {
     const id = call?.toolCallId;
     if (!validId(id)) return;
     const info = calls.get(id) ?? { paths: new Set() };
-    info.kind ??= call.kind;
-    if ((call.kind != null && call.kind !== info.kind) ||
-        (call.status != null && !['pending', 'in_progress'].includes(call.status))) info.blocked = true;
+    info.kind = call.kind ?? info.kind;
+    if (writes.has(call.kind)) info.write = true;
+    if (call.status != null && !['pending', 'in_progress'].includes(call.status)) info.blocked = true;
+    if (call.rawInput?.ServerName === 'questboard') info.boardTool = call.rawInput.ToolName;
     // An empty update must never erase a previously reported location.
     if (call.locations != null) {
       if (!Array.isArray(call.locations)) info.blocked = true;
@@ -189,25 +190,19 @@ export function acpDriver(launch, cwd, tools, resume, fetched) {
     return info;
   }
 
-  // Some agents request approval even for the MCP call that fetches the ticket.
-  // Match only the structured target of a tool we offered, never its display title.
-  function initialRead(call) {
-    const input = call.rawInput;
-    return call.kind === 'execute' && call.name === 'call_mcp_tool' && input?.ServerName === 'questboard' &&
-      (launch.chat || input.ToolName === 'questboard_read' || input.ToolName === 'questboard_guide') &&
-      tools.some(tool => tool.name === input.ToolName);
-  }
-
+  // Authorize one live operation, never a permanent permission. Read locations
+  // can legitimately refer to the handbook, attachments or CLI tool output.
   function permission(params) {
     if (!active() || params?.sessionId !== sessionId || !Array.isArray(params.options)) return denied;
     const info = describe(params.toolCall);
-    if (!info || info.blocked || !(kinds.has(info.kind) || (info.kind === 'fetch' && network)) ||
-        ![...info.paths].every(path => within(roots, path))) return denied;
-    if ((launch.chat || fetched?.() !== true) && (info.paths.size || !initialRead(params.toolCall))) return denied;
-    const choices = params.options.filter(option => option?.kind === 'allow_once');
-    const optionId = choices[0]?.optionId;
-    if (choices.length !== 1 || !validId(optionId) ||
-        params.options.filter(option => option?.optionId === optionId).length !== 1) return denied;
+    if (!info || info.blocked) return denied;
+    const beforeTicket = !launch.chat && fetched?.() !== true;
+    if (info.boardTool && (!tools.some(t => t.name === info.boardTool) ||
+        (beforeTicket && !['questboard_read', 'questboard_guide'].includes(info.boardTool)))) return denied;
+    if ((info.kind === 'fetch' && !network) || (info.kind === 'switch_mode' && protectedMain)) return denied;
+    if (info.write && (protectedMain || beforeTicket || ![...info.paths].every(path => within(roots, path)))) return denied;
+    const optionId = params.options.find(option => option?.kind === 'allow_once')?.optionId;
+    if (!validId(optionId) || params.options.filter(o => o?.optionId === optionId).length !== 1) return denied;
     return { outcome: 'selected', optionId };
   }
 
@@ -239,6 +234,7 @@ export function acpDriver(launch, cwd, tools, resume, fetched) {
           if (method === 'session/request_permission') {
             if (active()) activity = true;
             const outcome = typeof id === 'string' || Number.isSafeInteger(id) ? permission(params) : denied;
+            if (outcome === denied && active() && params?.sessionId === sessionId) refusal = true;
             send({ id, result: { outcome } });
           } else send({ id, error: { code: -32601, message: 'Method not found' } });
         } else if (method === 'session/update') update(params);
@@ -260,15 +256,19 @@ export function acpDriver(launch, cwd, tools, resume, fetched) {
 
   async function open(options, load = false) {
     const grantedRoots = options.permissions?.writableRoots ?? [];
-    if (closed || transport || !absolute(cwd) || options.cwd !== cwd || options.readOnly ||
+    if (closed || transport || !absolute(cwd) || options.cwd !== cwd ||
+        (options.readOnly && !launch.chat) || (launch.chat && grantedRoots.length) ||
         !Array.isArray(grantedRoots) || !grantedRoots.every(absolute) || (load && (!resume || !validId(options.id)))) {
       throw fault('ACP 会话或工作区与授权不一致');
     }
     roots = [cwd, ...grantedRoots];
     if (launch.chat?.attachments) roots.push(launch.chat.attachments);
-    network = options.permissions?.network === true;
+    network = options.permissions?.network ?? !!launch.chat;
+    protectedMain = !!launch.chat && options.readOnly;
     spawned = Date.now();
-    transport = spawnLines({ ...launch, cwd, onLine,
+    // In a protected turn only scratch is in the native write workspace.
+    const args = protectedMain && !launch.args.includes('--sandbox') ? [...launch.args, '--sandbox'] : launch.args;
+    transport = spawnLines({ ...launch, args, cwd, onLine,
       onDiagnostic: text => { diagnostic = classify(text) ?? diagnostic; },
       onExit: () => {
         // A broken transport after submission is ambiguous. Never replay it.
@@ -283,8 +283,8 @@ export function acpDriver(launch, cwd, tools, resume, fetched) {
 
     if (failed || closed) throw failed || fault();
     bridge = toolBridge(tools, active, launch.chat ? launch.chat.instructions ?? '' : undefined);
-    const { command, args, env } = await bridge;
-    const setup = { cwd, mcpServers: [{ name: 'questboard', command, args,
+    const { command, args: bridgeArgs, env } = await bridge;
+    const setup = { cwd, mcpServers: [{ name: 'questboard', command, args: bridgeArgs,
       env: Object.entries(env).map(([name, value]) => ({ name, value })) }] };
     const support = hello.agentCapabilities?.sessionCapabilities?.additionalDirectories;
     // ACP v1 advertises this extension with an object. Always resend this
@@ -301,7 +301,7 @@ export function acpDriver(launch, cwd, tools, resume, fetched) {
       throw fault('ACP 会话或工作区与授权不一致');
     }
     if (launch.chat) {
-      await request('session/set_mode', { sessionId, modeId: 'auto' });
+      if (protectedMain) await request('session/set_mode', { sessionId, modeId: 'default' });
       if (launch.model) await request('session/set_model', { sessionId, modelId: launch.model });
     }
     return { id: sessionId, run, interrupt };
@@ -323,6 +323,8 @@ export function acpDriver(launch, cwd, tools, resume, fetched) {
       }
     }
     const { stopReason } = await request('session/prompt', { sessionId, prompt });
+    if (launch.chat && !cancelled && refusal && !answer && (stopReason === 'end_turn' || stopReason === 'cancelled'))
+      return { status: 'completed', answer, notice: '本轮工具申请未获授权，平台未返回回复' };
     if (cancelled || stopReason === 'cancelled') return { status: 'interrupted' };
     if (stopReason !== 'end_turn') throw fault('ACP 代理未完成本轮执行');
     if (!activity && !fetched?.()) {

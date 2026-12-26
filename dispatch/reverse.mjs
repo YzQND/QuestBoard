@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { hash, manifest, records, refuse, status } from './git.mjs';
 import { asset, key } from './resources.mjs';
-import { mainRepo, openTask, retireTask } from './worktrees.mjs';
+import { mainRepo, mergeAttributes, openTask, retireTask } from './worktrees.mjs';
 
 const check = (ok, reason) => { if (!ok) refuse(reason); };
 const diff = (git, format, from, to) => records(git(['diff', format, '-z',
@@ -41,7 +41,7 @@ function unsafeOverlap(git, from, to, shared) {
     .filter(row => row.startsWith('-\t-\t')).map(row => row.slice(4)));
   // Even with external drivers disabled, the built-in 'union' driver can
   // silently keep both sides of competing edits. Require the text driver.
-  const attrs = records(git(['check-attr', '-z', '--stdin', 'merge'], shared.map(f => f.path).join('\0') + '\0'));
+  const attrs = mergeAttributes(git, shared.map(f => f.path));
   return shared.filter(({ path, structural }, i) => structural || asset(path) || binary.has(path) ||
     !['unspecified', 'set', 'text'].includes(attrs[i * 3 + 2])).map(f => f.path);
 }
@@ -108,9 +108,13 @@ function simulate(git, { cwd, changes, head: expected, targetBranch, references 
       Math.max(laterThan.get(key(path)) ?? 0, history.get(changes[i].merged)));
   }
   const related = [];
+  const earliest = Math.max(...changes.map(change => history.get(change.merged)));
   for (const entry of references) {
-    const paths = entry.files.filter(path => history.get(entry.merged) < laterThan.get(key(path)));
-    if (paths.length) related.push({ ticket: entry.ticket, job: entry.job, files: paths });
+    const position = history.get(entry.merged);
+    if (position == null || position >= earliest) continue;
+    const paths = entry.files.filter(path => position < laterThan.get(key(path)));
+    if (entry.dependency || paths.length) related.push({ ticket: entry.ticket, job: entry.job, files: paths,
+      ...(entry.dependency && { dependency: true }) });
   }
   const canResolve = textConflict && files.length <= 256 && files.every(path => !asset(path)) &&
     steps.every(({ from, to }) => !diff(git, '--numstat', from, to).some(row => row.startsWith('-\t-\t')));
@@ -122,11 +126,55 @@ export function previewReverse(options) {
   return simulate(mainRepo(options.cwd), options);
 }
 
-export function checkUnpublished({ cwd, task, tip }) {
+export function checkUnpublished({ cwd, task, tip, plan, recheck, operation, repair, repairTicket, confirmHead, state, interrupted }) {
   const git = mainRepo(cwd);
   check(hash.test(tip), '交付缺少有效的提交号');
-  git(['merge-base', '--is-ancestor', tip, 'refs/heads/' + task.targetBranch], undefined, undefined, true);
-  check(git.lastStatus === 1, '此提交已进入目标分支或无法确认，请核对并重试合入以同步记录');
+  const targetHead = () => git(['rev-parse', '--verify', 'refs/heads/' + task.targetBranch]).trim();
+  const head = targetHead();
+  git(['merge-base', '--is-ancestor', tip, head], undefined, undefined, true);
+  if (git.lastStatus === 1) return;
+  if (confirmHead) check(head === confirmHead, '正式分支已变化，请刷新后重新核对');
+
+  // Only an explicit retry can propose a new receipt. The old evidence must
+  // never be applied to a second parent or to an unrelated producer change.
+  const applied = '此提交已进入目标分支或无法确认，请核对并重试合入以同步记录';
+  const withdraw = !recheck && !operation && !repair && !repairTicket && head === confirmHead;
+  if (!plan?.candidate) {
+    if (withdraw) return { declined: head };
+    refuse('任务提交已进入目标分支，缺少原组合记录。请核对主线后撤回交付并从主线重新分派');
+  }
+  check((recheck || withdraw) && !plan.conflicts.length, applied);
+  const line = git(['rev-list', '--first-parent', '--reverse', '--ancestry-path=' + tip,
+    plan.target + '..' + head]).trim().split('\n');
+  const candidate = line[0];
+  check(candidate, applied);
+  if (line.includes(plan.candidate)) {
+    // The exact candidate may itself span several task commits. Preserve
+    // its full first-parent interval when a producer fast-forwarded it.
+    if (withdraw && plan.externalHead && state === 'blocked') return { declined: head };
+    check(recheck && (!interrupted || plan.externalHead), applied);
+    return { ...plan, externalHead: head };
+  }
+  git(['merge-base', '--is-ancestor', tip, candidate]);
+  const target = git(['rev-parse', '--verify', candidate + '^1']).trim();
+  git(['merge-base', '--is-ancestor', plan.target, target]);
+  // Compare file names, modes and full before/after blob IDs. History must
+  // reverse just this delivery, including when HEAD has since moved on.
+  const raw = (from, to) => git(['diff', '--raw', '--no-abbrev', '-z', '--no-renames',
+    '--no-ext-diff', '--no-textconv', from, to, '--']);
+  const mismatch = raw(target, candidate) !== raw(plan.target, plan.candidate) || (operation && target !== task.base);
+  // A matching patch can still fail verification in its new context. The
+  // producer can reject that external result without undoing any Git changes.
+  if (withdraw && (mismatch || (plan.externalHead && state === 'blocked'))) {
+    check(targetHead() === head, '正式分支已变化，请刷新后重新核对');
+    return { declined: head };
+  }
+  if (mismatch) {
+    refuse('外部合入与已验证交付的改动不一致，请核对主线与交付范围' +
+      (operation || repair || repairTicket ? '' : '。可撤回本轮交付后重新派发，主线改动将保留'));
+  }
+  check(recheck, '此提交已进入目标分支，请重新组合并验证外部合入结果');
+  return { ...plan, candidate, target, externalHead: head };
 }
 
 export function prepareReverse(options) {

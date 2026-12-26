@@ -13,7 +13,7 @@ export class ChatHistory {
       CREATE TABLE IF NOT EXISTS chats (
         id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
         title TEXT NOT NULL, renamed INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
-        remote TEXT, cwd TEXT, pure INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL
+        remote TEXT, cwd TEXT, projectTools INTEGER NOT NULL DEFAULT 0, pure INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, updatedAt INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS chat_list ON chats(project,updatedAt);
       CREATE TABLE IF NOT EXISTS chat_turns (
@@ -36,7 +36,11 @@ export class ChatHistory {
         project INTEGER PRIMARY KEY REFERENCES projects, paths TEXT NOT NULL
       ) STRICT;
     `);
-    if (!db.prepare('PRAGMA table_info(chats)').all().some(c => c.name === 'pure')) {
+    const columns = db.prepare('PRAGMA table_info(chats)').all().map(c => c.name);
+    if (!columns.includes('projectTools')) {
+      db.exec('ALTER TABLE chats ADD COLUMN projectTools INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!columns.includes('pure')) {
       db.exec('ALTER TABLE chats ADD COLUMN pure INTEGER NOT NULL DEFAULT 0');
     }
   }
@@ -55,7 +59,7 @@ export class ChatHistory {
   }
 
   thread(project, id) {
-    const chat = this.db.prepare(`SELECT ${columns},remote,cwd FROM chats WHERE id=? AND project=?`).get(id, project);
+    const chat = this.db.prepare(`SELECT ${columns},remote,cwd,projectTools FROM chats WHERE id=? AND project=?`).get(id, project);
     ensure(chat, '找不到该项目的对话', 404);
     return chat;
   }
@@ -96,8 +100,8 @@ export class ChatHistory {
     return { id, turn };
   }
 
-  saveSession(id, remote, cwd) {
-    this.db.prepare('UPDATE chats SET remote=?,cwd=? WHERE id=?').run(remote, cwd, id);
+  saveSession(id, remote, cwd, projectTools) {
+    this.db.prepare('UPDATE chats SET remote=?,cwd=?,projectTools=? WHERE id=?').run(remote, cwd, projectTools, id);
   }
 
   finish(turn, answer, steps, error) {

@@ -1,7 +1,7 @@
-import { Versions } from './versions.mjs';
+import { Versions, assetBlockers, upstreamTickets } from './versions.mjs';
 import { assetCycle } from './scheduling.mjs';
 import { runtimePath, storedPath } from './paths.mjs';
-import { conflict } from './resources.mjs';
+import { chatConflict, conflict, key, overlap } from './resources.mjs';
 import { channelLabel, engineName, engineProfile, legacyChannel, sameChannel } from './engines.mjs';
 
 export function ensure(condition, message, status = 409) {
@@ -16,7 +16,7 @@ const live = "('queued','starting','running','stopping','held')";
 export const reserved = `EXISTS (SELECT 1 FROM jobs j WHERE j.ticket=tickets.id AND j.status IN ${live})`;
 const select = `SELECT j.*,a.channelRoots,t.title,t.priority,t.project,p.phase,p.whole,p.request,p.sequence,c.source AS resumeFrom,v.job AS isolatedJob,
     u.port AS mcpPort,u.building,json_extract(v.data,'$.slotOwner') AS slotOwner,
-    json_extract(v.data,'$.dependsOn') AS dependsOn,p.waitCycle,
+    json_extract(v.data,'$.dependsOn') AS dependsOn,p.waitCycle,p.continuing,
     (SELECT src.ticket FROM versions src WHERE src.job=json_extract(v.data,'$.repair.job')
        AND src.state='fixing' AND src.project=t.project AND json_extract(src.data,'$.repairTicket')=j.ticket) AS repairOf,
     (j.provider='codex' AND j.engineProfile='unreal' AND v.job IS NOT NULL
@@ -26,10 +26,11 @@ const select = `SELECT j.*,a.channelRoots,t.title,t.priority,t.project,p.phase,p
   LEFT JOIN dispatch_access a ON a.project=t.project
   LEFT JOIN job_phases p ON p.job=j.id LEFT JOIN job_continuations c ON c.job=j.id LEFT JOIN versions v ON v.job=j.id`;
 
-function unpack({ whole, request, isolatedJob, dependsOn, waitCycle, ...row }) {
+function unpack({ whole, request, isolatedJob, dependsOn, waitCycle, continuing, ...row }) {
   const paths = JSON.parse(row.paths);
   const dynamic = row.phase != null;
   return { ...row, cwd: runtimePath(row.cwd), paths, dependsOn: JSON.parse(dependsOn || '[]'), waitCycle: JSON.parse(waitCycle || '[]'),
+    ...(continuing ? { continuing: JSON.parse(continuing) } : {}),
     ...(isolatedJob ? { isolated: true } : {}), ue: !!row.ue, dynamic, exclusive: dynamic ? !!whole : !paths.length,
     standards: JSON.parse(row.standards), request: request ? JSON.parse(request) : null };
 }
@@ -53,7 +54,8 @@ export class Queue {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS jobs (
         id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES tickets,
-        revision INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+        revision INTEGER NOT NULL, controlRevision INTEGER NOT NULL DEFAULT 1,
+        kind TEXT NOT NULL, status TEXT NOT NULL,
         provider TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL,
         paths TEXT NOT NULL, ue INTEGER NOT NULL, session TEXT NOT NULL DEFAULT '',
         reason TEXT NOT NULL DEFAULT '', createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
@@ -78,6 +80,10 @@ export class Queue {
         time INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS job_logs ON job_log(job,id);
+      CREATE TABLE IF NOT EXISTS external_writes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL UNIQUE REFERENCES projects,
+        kind TEXT NOT NULL, source INTEGER NOT NULL, cwd TEXT NOT NULL, uncertain INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS scheduler (id INTEGER PRIMARY KEY CHECK(id=1), pid INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS dispatch_limits (
         id INTEGER PRIMARY KEY CHECK(id=1), agents INTEGER NOT NULL CHECK(agents BETWEEN 1 AND 32),
@@ -91,17 +97,27 @@ export class Queue {
     `);
     this.versions = new Versions(db);
     this.fileWrites = new Set();
+    if (!db.prepare('PRAGMA table_info(jobs)').all().some(c => c.name === 'controlRevision')) {
+      db.exec(`ALTER TABLE jobs ADD COLUMN controlRevision INTEGER NOT NULL DEFAULT 1;
+        UPDATE jobs SET controlRevision=(SELECT revision FROM tickets WHERE id=jobs.ticket) WHERE status IN ${live};
+        INSERT INTO external_writes(project,kind,source,cwd,uncertain)
+          SELECT project,'build',MAX(job),json_extract(data,'$.cwd'),1 FROM versions
+          WHERE json_extract(data,'$.buildPending')=1 AND json_extract(data,'$.mainBuild.uncertain')=1
+          GROUP BY project`);
+    }
     this.recycling = new Set();
     // Existing settings and historical jobs keep their previous provider defaults.
     for (const [table, fields] of [
       ['dispatch_settings', { effort: '', standardsDir: defaultStandardsDir }],
       ['jobs', { effort: '', standards: '[]', engine: 'auto', engineProfile: 'auto' }],
-      ['job_phases', { waitCycle: '', grantReceipt: '' }],
+      ['job_phases', { waitCycle: '', grantReceipt: '', continuing: '' }],
     ]) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all();
       for (const [name, fallback] of Object.entries(fields)) {
         if (!columns.some(col => col.name === name)) {
           db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} TEXT NOT NULL DEFAULT '${fallback}'`);
+          if (name === 'continuing') db.exec(`UPDATE job_phases SET continuing=json_extract(request,'$.continuing')
+            WHERE json_type(request,'$.continuing')='array'`);
         }
       }
     }
@@ -165,6 +181,8 @@ export class Queue {
 
   save(project, options, { old = this.settings(project), hasManual } = {}) {
     ensure(!this.current().some(job => job.project === project), '请先结束该项目已排队或占用资源的任务');
+    if (old?.cwd !== options.cwd || old?.channelRoots !== (options.channelRoots ?? ''))
+      ensure(!this.db.prepare('SELECT 1 FROM external_writes WHERE project=?').get(project), '请先结束正在写入工程的对话或编译');
     const { cwd, provider, model, mode, effort = '', standardsDir = defaultStandardsDir } = options;
     const engine = engineName(options.engine === undefined ? this.engine(project) : options.engine);
     const profile = engineProfile(engine, cwd);
@@ -196,19 +214,16 @@ export class Queue {
 
   enqueue(row, options, now) {
     ensure(!this.has(row.id), '该需求已有派发记录，请勿重复启动');
-    const { dependsOn = [] } = options;
+    let { dependsOn } = options;
+    if (dependsOn === undefined) dependsOn = options.isolated && row.reopenReason && this.versions.mayDepend(row.id)
+      ? this.versions.previousDependencies(row.id) : [];
     ensure(Array.isArray(dependsOn) && dependsOn.length <= 32 && new Set(dependsOn).size === dependsOn.length &&
       dependsOn.every(Number.isSafeInteger), '前置需求须为不重复的需求编号，最多 32 项', 400);
     if (dependsOn.length) {
       ensure(options.isolated && this.versions.mayDepend(row.id), '仅新的独立需求可指定前置需求');
+      dependsOn = this.versions.originalDependencies(dependsOn);
       const valid = new Set(this.versions.prerequisites(row.project).map(t => t.id));
       ensure(dependsOn.every(id => id !== row.id && valid.has(id)), '前置需求必须是同项目其他有效需求', 400);
-      const edges = new Map(this.current().filter(j => j.status === 'queued').map(j => [j.ticket, j.dependsOn]));
-      const seen = new Set(dependsOn);
-      for (const id of seen) {
-        ensure(id !== row.id, '前置需求形成循环，请调整依赖关系');
-        for (const parent of edges.get(id) ?? []) seen.add(parent);
-      }
     }
     const { kind, paths, ue, provider, model, effort = '', cwd, standards = [] } = options;
     const { engine = 'auto', engineProfile: saved = 'auto' } = this.settings(row.project) ?? {};
@@ -219,7 +234,7 @@ export class Queue {
       VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?)`)
       .run(row.id, row.revision + 1, kind, provider, model, effort, storedPath(cwd), JSON.stringify(paths), Number(ue),
         now, now, JSON.stringify(standards), engine, profile).lastInsertRowid;
-    this.versions.enlist(id, row, { ...options, engineProfile: profile }, now);
+    this.versions.enlist(id, row, { ...options, dependsOn, engineProfile: profile }, now);
     // Fixed-scope rework cannot replan inside a live session. Reject the
     // cyclic authorization before committing it, preserving both deliveries.
     if (options.isolated && !options.dynamic && kind !== 'history') {
@@ -268,29 +283,25 @@ export class Queue {
   // Only the exact submission being accepted may schedule housekeeping.
   // Never infer permission from an old 'done' ticket or a manual submission.
   accepted(ticket, now) {
-    const job = this.db.prepare(`SELECT j.id,j.provider FROM jobs j JOIN events e
-      ON j.ticket=e.ticket AND j.updatedAt=e.createdAt
-      WHERE e.id=(SELECT max(id) FROM events WHERE ticket=? AND action='submit')
-        AND j.status='review' AND e.actor=? ORDER BY j.id DESC LIMIT 1`).get(ticket.id, ticket.agent);
-    if (!job || ticket.agent !== agent(job)) return;
-    const v = this.versions.get(job.id);
+    const job = this.db.prepare(`SELECT job FROM events WHERE ticket=? AND action='submit'
+      ORDER BY id DESC LIMIT 1`).get(ticket.id)?.job;
+    if (!job) return;
+    const v = this.versions.get(job);
     if (!v?.task || !legacyChannel(v) || !['merged', 'empty'].includes(v.state) || v.retiredAt || v.cacheCleanup ||
         v.project !== ticket.project || v.space !== this.versions.mode(ticket.project)) return;
     this.versions.edit(v, v.state, { cacheCleanup: { state: 'pending', requestedAt: now } }, now);
   }
 
-  // The submit event and final job update share a transaction and timestamp.
   // Follow this delivery only. A reopen ends its review, even if another agent later submits.
   reviewEvents(job) {
     if (job.status !== 'review') return [];
     this.decisions ??= this.db.prepare(`
       SELECT action, createdAt AS time FROM events
       WHERE ticket=? AND action IN ('accept','reopen','submit') AND id > (
-        SELECT id FROM events WHERE ticket=? AND action='submit' AND actor=? AND createdAt=?
-        ORDER BY id LIMIT 1
+        SELECT id FROM events WHERE ticket=? AND action='submit' AND job=?
       ) ORDER BY id LIMIT 2`);
     const decisions = [];
-    for (const { action, time } of this.decisions.all(job.ticket, job.ticket, agent(job), job.updatedAt)) {
+    for (const { action, time } of this.decisions.all(job.ticket, job.ticket, job.id)) {
       if (action === 'submit') break;
       if (action === 'reopen') {
         decisions.push(decisions.length
@@ -308,12 +319,11 @@ export class Queue {
   previousDelivery(ticket, { provider, cwd, isolated = false }) {
     this.delivery ??= this.db.prepare(`
       SELECT j.id,j.provider,j.session,e.actor FROM events e
-      JOIN jobs j ON j.ticket=e.ticket AND j.updatedAt=e.createdAt
+      JOIN jobs j ON j.id=e.job
       WHERE e.id=(SELECT max(id) FROM events WHERE ticket=? AND action='submit')
         AND e.id < (SELECT max(id) FROM events WHERE ticket=e.ticket AND action='reopen')
         AND j.status='review' AND j.cwd IN (?,?) AND j.session!=''
-        AND e.actor='Agent · ' || j.provider || ' #' || j.id
-      ORDER BY j.id DESC LIMIT 1`);
+      LIMIT 1`);
     const source = this.delivery.get(ticket, cwd, storedPath(cwd));
     if (source && (provider == null || source.provider === provider) &&
         !!this.versions.get(source.id) === isolated) return source;
@@ -328,6 +338,7 @@ export class Queue {
         if (this.versions.historyDraft(ticket.id)) ticket.historyDraft = true;
         if (settings.isolated) ticket.mayDepend = this.versions.mayDepend(ticket.id);
         if (reopened) {
+          if (ticket.mayDepend) ticket.dependsOn = this.versions.originalDependencies(this.versions.previousDependencies(ticket.id));
           // The user can change their selection and then switch back. Only the
           // last actual delivery can offer a session, regardless of later edits.
           const source = this.previousDelivery(ticket.id, { cwd: settings.cwd, isolated: settings.isolated });
@@ -340,7 +351,7 @@ export class Queue {
   }
 
   manual() {
-    return this.db.prepare(`SELECT t.id,t.project,t.title,t.agent,s.cwd,a.channelRoots,
+    return this.db.prepare(`SELECT t.id,t.project,t.title,t.agent,t.revision,t.leaseUntil,s.cwd,a.channelRoots,
       coalesce(e.engineProfile,'auto') AS engineProfile FROM tickets t
       LEFT JOIN dispatch_settings s ON s.project=t.project
       LEFT JOIN dispatch_access a ON a.project=t.project LEFT JOIN project_engines e ON e.project=t.project
@@ -360,21 +371,86 @@ export class Queue {
     // needs to resume before it can release a retained asset.
     const legacyWaiters = jobs.filter(j => j.isolated && !j.slotOwner && (j.request || j.status === 'held')).length;
     const { limit, ueLimit } = this.limits();
+    // A reopened input may be needed by every reserved delivery. Only that
+    // input can use idle execution capacity beyond the reservation limit.
+    const graphs = new Map(), upstream = new Map();
+    const needsJob = (downstream, job) => {
+      if (!upstream.has(downstream)) {
+        if (!graphs.has(job.project)) graphs.set(job.project, this.versions.dependencyGraph(job.project));
+        const graph = graphs.get(job.project);
+        upstream.set(downstream, upstreamTickets(graph, graph.get(downstream)));
+      }
+      const inputs = upstream.get(downstream);
+      return inputs.has(job.ticket) || inputs.has(job.repairOf);
+    };
     function available(job) {
       if (physical >= limit) return false;
       if (!job.slotOwner) return active < limit || (job.isolated && job.status !== 'queued');
       const reservation = slots.get(job.slotOwner);
-      if (!reservation) return active + legacyWaiters < limit;
+      if (!reservation) return active + legacyWaiters < limit ||
+        (job.status === 'queued' && physical + legacyWaiters < limit && [...slots.values()].some(
+          slot => slot.project === job.project && needsJob(slot.ticket, job)));
       // A former owner can continue even when the cap was lowered. Never
       // launch two independent runners against the same reservation.
       return reservation.job === job.id || ['fixing', 'buildFailed'].includes(reservation.stage);
     }
-    return { active, physical, limit, ueLimit, slots, available, legacyWaiters };
+    return { active, physical, limit, ueLimit, slots, available, legacyWaiters, needsJob };
+  }
+
+  // Shared checkouts retain unfinished files across a phase switch, even
+  // while the driver is offline. Isolated worktrees have their own asset ledger.
+  sharedLocks(jobs) {
+    const locks = [];
+    for (const j of jobs) {
+      if (j.isolated || !j.dynamic || j.status === 'queued') continue;
+      const paths = this.gitState(j.id)?.pending?.map(([path]) => path) ?? j.continuing ?? [];
+      for (const path of paths) locks.push({ project: j.project, cwd: j.cwd, ticket: j.ticket, path });
+    }
+    return locks;
+  }
+
+  // An unresolved UE build keeps its editor channel, but does not own
+  // the global verification queue for unrelated engines.
+  buildBusy() {
+    return !!this.db.prepare("SELECT 1 FROM external_writes WHERE kind='build'").get();
+  }
+
+  writeBusy({ cwd, channelRoots, engineProfile }, editor = false) {
+    return (editor && legacyChannel({ engineProfile }) && this.buildBusy()) ||
+      chatConflict({ cwd, ue: editor, channelRoots }, this.writeFolders());
+  }
+
+  // File tools recheck only the requested path at the instant of the write.
+  // An isolated task's private checkout never grants write access to main.
+  canWriteChat(project, cwd, path, ownWrite = null) {
+    const target = path ? cwd + '/' + path : cwd;
+    const docs = path && /^docs\//i.test(path);
+    if (!docs && this.versions.hasBranch(project)) return false;
+    const lane = this.versions.lane();
+    if (lane?.project === project) {
+      if (!docs) return false;
+      if (lane.state === 'publishing' &&
+          !(lane.plan?.delta ?? lane.files)?.every(file => !overlap(key(file), key(path)))) return false;
+    } else if (lane && chatConflict({ cwd: lane.cwd, ue: true, channelRoots: lane.channelRoots }, [target])) return false;
+    if (this.fileWrites.has(project) && !(docs && this.versions.buildLane?.project === project)) return false;
+    if (chatConflict({ cwd: target }, this.writeFolders(docs ? project : null, ownWrite))) return false;
+    if (this.versions.locks(project).some(l => !path || overlap(key(path), key(l.path)))) return false;
+    const jobs = this.current();
+    return !this.manual().some(j => j.cwd && chatConflict(j, [target])) &&
+      !this.sharedLocks(jobs).some(l => overlap(key(target), key(l.cwd + '/' + l.path))) &&
+      !jobs.some(j => {
+        if (j.status === 'queued' || j.request) return false;
+        // Even a whole-branch grant writes to its own checkout. Only its
+        // shared editor roots and the asset locks above can overlap docs/.
+        const privateBranch = docs && j.isolated && j.project === project;
+        return chatConflict(privateBranch ? { ...j, exclusive: false } : j, [target]);
+      });
   }
 
   manualConflict(project) {
     const settings = this.settings(project);
     if (!settings) return '';
+    if (this.writeBusy(settings, true)) return '对话或编译仍占用工程，请稍后接单';
     if (this.fileWrites.has(project)) return '正在写入人工变更，请稍后接单';
     if (this.versions.startBarriers(project).length) return '请先完成主工程合入与编译';
     const lane = this.versions.lane();
@@ -382,6 +458,8 @@ export class Queue {
     if (lane && sameChannel(request, lane)) return `验证工作区正在使用 ${channelLabel(request)}（#${lane.ticket}）`;
     if (this.versions.locks(project).length) return '仍有待合入的资产锁，请先处理交付';
     const jobs = this.current(), manual = this.manual();
+    if (assetBlockers(request, this.sharedLocks(jobs)).length)
+      return '共享工程有未交付的文件，请等待任务完成或移交';
     const occupied = jobs.filter(j => j.status !== 'queued' && !j.request).concat(manual.filter(m => m.cwd));
     for (const other of occupied) {
       const reason = conflict(request, other);
@@ -390,6 +468,29 @@ export class Queue {
     const { active, limit } = this.capacity(jobs, manual);
     if (active >= limit) return '执行名额已满';
     return '';
+  }
+
+  // Record ownership before spawning. A crashed host cannot attest that
+  // child processes have exited, even if it never received their last reply.
+  holdWrite(project, kind, source, cwd) {
+    return this.db.prepare('INSERT INTO external_writes(project,kind,source,cwd) VALUES(?,?,?,?)')
+      .run(project, kind, source, storedPath(cwd)).lastInsertRowid;
+  }
+
+  finishWrite(id, uncertain = false) {
+    this.db.prepare(uncertain ? 'UPDATE external_writes SET uncertain=1 WHERE id=?'
+      : 'DELETE FROM external_writes WHERE id=?').run(id);
+  }
+
+  writeFolders(docsProject = null, ownWrite = null) {
+    return this.db.prepare(`SELECT cwd,channelRoots FROM external_writes
+      LEFT JOIN dispatch_access ON dispatch_access.project=external_writes.project AND kind='build'
+      WHERE id IS NOT ? AND (external_writes.project IS NOT ? OR kind!='build' OR uncertain=1)`)
+      .all(ownWrite, docsProject).flatMap(w => [runtimePath(w.cwd), ...(w.channelRoots ? w.channelRoots.split('\n') : [])]);
+  }
+
+  uncertainWrites(project) {
+    return this.db.prepare('SELECT id,kind,source FROM external_writes WHERE project=? AND uncertain=1').all(project);
   }
 
   owner(start) {
@@ -405,10 +506,15 @@ export class Queue {
       ensure(!alive, '该数据库已有调度服务，请勿同时启动两个实例');
     }
     this.db.prepare('INSERT OR REPLACE INTO scheduler VALUES(1,?)').run(process.pid);
+    this.db.exec('UPDATE external_writes SET uncertain=1');
+  }
+
+  bumpControl(id) {
+    this.db.prepare('UPDATE jobs SET controlRevision=controlRevision+1 WHERE id=?').run(id);
   }
 
   update(job, status, reason, now, session = job.session) {
-    const result = this.db.prepare(`UPDATE jobs SET status=?,reason=?,updatedAt=?,session=? WHERE id=? AND status=?`)
+    const result = this.db.prepare(`UPDATE jobs SET status=?,reason=?,updatedAt=?,session=?,controlRevision=controlRevision+1 WHERE id=? AND status=?`)
       .run(status, reason, now, session, job.id, job.status);
     ensure(result.changes, '任务状态已变化，请刷新');
     const acquired = status === 'starting' ? this.versions.reserve(job, now) : undefined;
@@ -416,7 +522,7 @@ export class Queue {
       this.db.prepare("UPDATE job_phases SET grantReceipt='' WHERE job=? AND grantReceipt!=''").run(job.id);
     if (['failed', 'handed', 'canceled'].includes(status)) this.versions.closeJob(job, status, now);
     if (['review', 'failed', 'handed', 'canceled'].includes(status)) {
-      if (job.dynamic) this.db.prepare("UPDATE job_phases SET waitCycle='' WHERE job=?").run(job.id);
+      if (job.dynamic) this.db.prepare("UPDATE job_phases SET waitCycle='',continuing='' WHERE job=?").run(job.id);
       this.db.prepare('DELETE FROM ue_leases WHERE job=?').run(job.id);
       this.db.prepare('DELETE FROM job_git WHERE job=?').run(job.id);
     }
@@ -435,11 +541,26 @@ export class Queue {
     this.db.prepare('DELETE FROM ue_leases WHERE job=?').run(job.id);
     const held = scopeLabel(job);
     if (held) this.log(job.id, 'resource', '已释放 ' + held, now);
+    // A withdrawn request or a scheduler-initiated read-only replan does not
+    // release renewed files. Only the next explicit scope or completion does.
+    if (request && !job.isolated && !this.gitState(job.id)) {
+      const previous = job.paths.length ? job.paths : job.continuing ?? [];
+      const continuing = new Set(request.exclusive ? job.continuing : []);
+      for (const path of request.paths) {
+        if (job.exclusive) continuing.add(path);
+        else for (const old of previous) {
+          if (overlap(key(old), key(path))) continuing.add(old.length > path.length ? old : path);
+        }
+      }
+      this.db.prepare('UPDATE job_phases SET continuing=? WHERE job=?')
+        .run(continuing.size ? JSON.stringify([...continuing]) : '', job.id);
+    }
     const order = request && this.log(job.id, 'resource',
       '申请 ' + (scopeLabel(request, job) || '只读阶段') + ' · ' + request.reason, now);
     this.db.prepare("UPDATE jobs SET paths='[]', ue=0, reason='' WHERE id=?").run(job.id);
     this.db.prepare("UPDATE job_phases SET whole=0,grantReceipt='',request=?,sequence=? WHERE job=?")
       .run(request ? JSON.stringify(request) : null, order, job.id);
+    this.bumpControl(job.id);
     this.touch(job.ticket);
   }
 
@@ -484,7 +605,8 @@ export class Queue {
   }
 
   log(id, kind, text, now) {
-    this.db.prepare('UPDATE jobs SET updatedAt=? WHERE id=?').run(now, id);
+    // A late driver message must not move a closed job's completion time.
+    this.db.prepare(`UPDATE jobs SET updatedAt=? WHERE id=? AND status IN ${live}`).run(now, id);
     return this.db.prepare('INSERT INTO job_log(job,time,kind,text) VALUES(?,?,?,?)')
       .run(id, now, kind, text.slice(0, 20000)).lastInsertRowid;
   }

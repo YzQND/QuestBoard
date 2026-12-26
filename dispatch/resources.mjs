@@ -96,11 +96,14 @@ export function channelRoots(cwd, text) {
   return [...roots];
 }
 
-function locks(scope) {
+function locks(scope, checkout = true) {
   if (readOnly(scope)) return [];
-  const { cwd, paths } = scope;
-  const root = key(cwd);
-  const held = paths?.length ? paths.map(path => root + '/' + key(path)) : [root];
+  const held = [];
+  if (checkout) {
+    const root = key(scope.cwd);
+    if (scope.paths?.length) held.push(...scope.paths.map(path => root + '/' + key(path)));
+    else held.push(root);
+  }
   if (scope.ue && scope.channelRoots) held.push(...scope.channelRoots.split('\n').map(key));
   return held;
 }
@@ -130,9 +133,28 @@ function directory(job, path) {
   catch { return true; }
 }
 
+// An isolated checkout is private, but its editor's extra roots are still shared.
+export function sharedWrites(job) {
+  return locks(job, !job.isolated || !!job.exclusive);
+}
+
+export function chatConflict(job, folders) {
+  return folders.length > 0 && sharedWrites(job).some(path => folders.some(cwd => overlap(path, key(cwd))));
+}
+
+// Validation owns the main checkout and the editor's extra directories,
+// including against shared jobs that do not request an editor themselves.
+export function channelConflict(job, lane) {
+  return (job.ue && sameChannel(job, lane)) ||
+    chatConflict(job, [lane.cwd, ...(lane.channelRoots ? lane.channelRoots.split('\n') : [])]);
+}
+
 export function conflict(a, b) {
-  if (a.ue && b.ue && sameChannel(a, b) && !separateEditors(a, b))
-    return legacyChannel(a) ? 'UE 执行通道已占用' : '编辑器通道已占用';
+  if (a.ue && b.ue && sameChannel(a, b)) {
+    if (!separateEditors(a, b)) return legacyChannel(a) ? 'UE 执行通道已占用' : '编辑器通道已占用';
+    // Separate UE projects have already checked checkout and cache overlap.
+    if (a.project !== b.project) return '';
+  }
   if (!a.cwd || !b.cwd) return a.project === b.project ? '同一工程已被占用' : '';
   // Isolated text edits have separate files and build inputs. An explicit
   // whole-project grant or a manual claimant still excludes other writers.

@@ -144,6 +144,23 @@ test('concurrent deliveries retain ownership across UE release and rejected revi
   assert.equal(store.get(b).verification, '验证通过');
   assert.equal(git('show', ':manual'), 'user staged');
   assert.equal(read('manual'), 'user unstaged');
+
+  const c = await enqueue('跨阶段提交'), d = await enqueue('后续改动');
+  (await phase(c)).send(request('Engine', true));
+  const writing = await phase(c);
+  write('Engine/a', 'pending change');
+  (await phase(d)).send(request('Engine/a', false));
+  await wait(d, () => job(d).request);
+  writing.send(request('Engine/a', false));
+  const again = await phase(c);
+  assert.deepEqual(again.grant.git.pending, ['Engine/a']);
+  assert.deepEqual(job(d).waitingFor, [c]);
+  again.send(review('Engine/a'));
+  const next = await phase(d);
+  assert.deepEqual(next.grant.git.protected, []);
+  assert.equal(git('show', 'HEAD:Engine/a'), 'pending change');
+  next.send(review());
+  await wait(d, () => job(d).status === 'review');
   assert.equal(read('UI/local'), 'pre-existing changes');
   assert.equal(state().active, 0);
 });

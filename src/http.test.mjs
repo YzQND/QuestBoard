@@ -68,7 +68,11 @@ test('concurrent claim-next, progress, submit with evidence, acceptance', async 
   const thumb = await fetch(src + '?thumb=1');
   const { format, width, height } = await sharp(Buffer.from(await thumb.arrayBuffer())).metadata();
   assert.deepEqual([format, width, height], ['webp', 800, 400]);
-  await api(path + '/accept', { actor: '验收人' });
+  await api(path + '/accept', { actor: '验收人' }, 400);
+  await api(path + '/accept', { actor: '验收人', revision: result.revision - 1 }, 409);
+  await api(path + '/accept', { actor: '验收人', revision: result.revision });
+  await api(path + '/reopen', { actor: '验收人', text: '旧表单' }, 400);
+  await api(path + '/reopen', { actor: '验收人', text: '旧表单', revision: result.revision }, 409);
   const done = await api('tickets?project=' + project + '&status=done&q=远景');
   assert.deepEqual(
     done.map((item) => item.id),

@@ -1,10 +1,11 @@
 import { lstatSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { legacyChannel, needsEditor } from './engines.mjs';
 import { join } from 'node:path';
 import { commitGit, manifest, records, refuse, status } from './git.mjs';
 import { asset, key, readOnly, scopes } from './resources.mjs';
 import { checkResolved, syncTask } from './sync.mjs';
-import { advanceForAsset, checkAssetBase, checkStandard, openTask, taskRepo } from './worktrees.mjs';
+import { advanceForAsset, checkAssetBase, checkPrerequisites, checkStandard, frozenTask, openPhaseTask, taskRepo } from './worktrees.mjs';
 
 const owns = (job, file) => !readOnly(job) && (job.exclusive || job.paths.some(path =>
   key(file) === key(path) || key(file).startsWith(key(path) + '/')));
@@ -16,9 +17,9 @@ function stamp(dir, file) {
 
 // A task can release a whole grant (including UE) without losing ownership of
 // files prepared in it. Writes outside the grant are never silently included.
-function auditPhase(job, task, initial, last, ending) {
-  const git = taskRepo(job.cwd, task);
-  const state = status(git, { light: true });
+function auditPhase(job, task, initial, last, ending, opened) {
+  const git = opened?.git ?? taskRepo(job.cwd, task);
+  const state = opened?.state ?? status(git, { light: true });
   if (state.staged.length || state.ignored.length) refuse('工作区含暂存或隐藏修改，请先人工检查');
   const pending = new Map(last?.pending);
   const granted = new Set([...job.paths, ...(last?.assets ?? [])].map(key));
@@ -43,6 +44,7 @@ function auditPhase(job, task, initial, last, ending) {
   checkAssetBase(job.cwd, task, ending ? assets : [...new Set([...job.paths, ...assets])]);
   const gitState = { phase: job.phase, assets, pending: [...pending],
     base: initial ?? { branch: task.name, head: task.head, dirty: [], ignored: [] } };
+  if (!ending) gitState.freeze = randomUUID();
   if (last?.resolving) {
     if (ending) checkResolved(git, task, last.resolving);
     else gitState.resolving = last.resolving;
@@ -125,9 +127,15 @@ export async function syncPhase({ job, version, last, force = false, expectedHea
 }
 
 export function startPhase({ job, version, last }) {
-  let task = version.task ?? openTask({ ...version, standards: job.standards });
+  const opened = !version.task && openPhaseTask({ ...version, standards: job.standards });
+  let task = version.task ?? opened.task;
+  const frozen = job.session && last?.freeze && last.phase === job.phase && frozenTask(job.cwd, task, last.freeze);
+  if (frozen) {
+    task = { ...task, head: frozen.head };
+    last = undefined;
+  }
   let base = last?.base;
-  if (version.task && !version.repair && !version.parent &&
+  if (!frozen && version.task && !version.repair && !version.parent &&
       !version.files.length && last?.phase !== job.phase) {
     const fresh = advanceForAsset(job.cwd, task, job.paths, job.standards,
       dirty => verifyPending(task, last, dirty));
@@ -138,10 +146,15 @@ export function startPhase({ job, version, last }) {
     for (const item of job.standards) checkStandard(job.cwd, task.path, item.path, item.name);
   }
   scopes(task.path, job.paths);
-  return { task, ...auditPhase(job, task, base, last, false) };
+  const result = auditPhase(job, task, base, last, false, opened);
+  if (frozen) {
+    result.recovered = frozen.files;
+    result.discovered.push(...frozen.files.filter(asset));
+  }
+  return { task, ...result };
 }
 
-export function endPhase({ job, version, last, result, approved }) {
+export function endPhase({ job, version, last, result, approved, requirements }) {
   const task = version.task;
   const { git: next, discovered } = auditPhase(job, task, last.base, last, true);
   if (!result) return { git: next, discovered };
@@ -152,8 +165,9 @@ export function endPhase({ job, version, last, result, approved }) {
   if (chosen.size !== next.pending.length || next.pending.some(([p]) => !chosen.has(key(p)))) {
     refuse('交付清单与隔离目录改动不一致，请核对所有阶段的未提交文件');
   }
-  if (!paths.length && !version.parent && (version.repair || version.operation?.resolve))
+  if (!paths.length && !version.files.length && !version.parent && (version.repair || version.operation?.resolve))
     refuse('合并需求须实际修复问题后再交付，无解时请报告阻塞');
+  if (requirements?.length) checkPrerequisites(taskRepo(job.cwd, task), requirements, task.targetBranch, task.head);
   // A direct delivery must acquire every lock before moving the task ref.
   // After the scheduler grants them, recheck the exact snapshot and main branch.
   if (approved) verifyPending(task, approved, next.pending.map(([path]) => path));
@@ -161,12 +175,12 @@ export function endPhase({ job, version, last, result, approved }) {
   const title = job.title.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]+/gu, ' ').trim();
   const tip = paths.length ? commitGit(task.path, next.base, paths,
     'QuestBoard #' + job.ticket + ' ' + title, {
-      origin: job.cwd,
+      origin: job.cwd, freeze: last.freeze,
       confirm(head) {
         if (head !== task.head || next.pending.some(([path, expected]) => stamp(task.path, path) !== expected)) {
           refuse('生成提交期间文件或基准被修改，请重新核对');
         }
       },
     }) : task.head;
-  return { git: next, tip, files: [...new Set([...version.files, ...paths])] };
+  return { git: next, tip, files: [...new Set([...version.files, ...paths])], requirements };
 }

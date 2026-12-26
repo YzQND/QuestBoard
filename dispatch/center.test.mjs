@@ -42,7 +42,7 @@ async function fixture(t, mode = 'hybrid') {
             const tools = Object.fromEntries(options.tools.map(tool => [tool.name, tool.call]));
             const task = driver.skipRead ? null : JSON.parse((await tools.questboard_read({})).text);
             turns.push({
-              id, prompt, images, task, tools, instructions: [],
+              id, prompt, images, task, tools, emit, instructions: [],
               finish: (answer = delivered) => current.resolve({ status: 'completed', answer }),
             });
             emit('start', '开始隔离测试');
@@ -299,7 +299,7 @@ test('history and timeline follow only the review of their own submission, inclu
     if (cancel) return q.update(job, 'canceled', '已取消排队', tx.now);
     tx.take(job);
     tx.finish(job, '完成', '通过');
-    q.update(job, 'review', '已提交至待验收', tx.now);
+    q.update(job, 'review', '已提交至待验收', tx.now, 'history-' + job.id);
     return job.id;
   });
   deliver(true);
@@ -316,6 +316,11 @@ test('history and timeline follow only the review of their own submission, inclu
   assert.deepEqual(logs(first).slice(-2), ['已提交至待验收', '验收通过']);
   assert.equal(store.get(id).revision, revision);
   action('reopen', { text: '再次调整' });
+  // An asynchronous steer may be acknowledged after review and reopen.
+  store.control((q, tx) => {
+    q.log(first, 'steer', '延迟确认', tx.now + 1);
+    assert.equal(q.previousDelivery(id, { cwd: tmpdir() })?.id, first);
+  });
   const second = deliver();
   assert.deepEqual(states(), ['review', 'reopened', 'canceled']);
   action('reopen', { text: '退回修改' });
@@ -323,7 +328,7 @@ test('history and timeline follow only the review of their own submission, inclu
   action('submit', { token, text: '人工修复', verification: '复测通过' });
   action('accept');
   assert.deepEqual(states(), ['returned', 'reopened', 'canceled']);
-  assert.deepEqual(logs(first).slice(-2), ['验收通过', '验收后重新打开']);
+  assert.deepEqual(logs(first).slice(-3), ['验收通过', '验收后重新打开', '延迟确认']);
   assert.deepEqual(logs(second).slice(-2), ['已提交至待验收', '已退回修改']);
 });
 
@@ -383,6 +388,70 @@ test('interrupted turns retain locks and resume in the same session with new ins
   assert.equal(store.get(second.id).status, 'open');
   assert.equal(job(second).status, 'handed');
   assert.ok(store.action(second.id, 'claim', { actor: 'manual' }).token);
+});
+
+test('lease renewal and comments preserve a live control, but never revive a previous runner', async t => {
+  const { center, store, create, command, enqueue, turns, job, act, snapshot } = await fixture(t);
+  const ticket = create('并发续租');
+  await enqueue(ticket);
+  await command('start');
+  await waitFor(() => turns.length === 1);
+  const { id, controlRevision } = job(ticket);
+  const before = store.get(ticket.id).revision;
+  store.action(ticket.id, 'comment', { actor: 'QA', text: '同一轮补充' });
+  store.control((q, tx) => {
+    q.db.prepare('UPDATE tickets SET leaseUntil=? WHERE id=?').run(tx.now + 1, ticket.id);
+    tx.renew();
+  });
+  assert.equal(store.get(ticket.id).revision, before + 2);
+  await command('jobs/' + id + '/stop', { controlRevision });
+  await waitFor(() => job(ticket).status === 'held');
+  await act(ticket, 'resume');
+  await waitFor(() => turns.length === 2);
+  const ack = Promise.withResolvers();
+  center.runners.get(id).session.steer = () => ack.promise;
+  const pending = act(ticket, 'steer', '旧指令');
+  assert.equal(job(ticket).canStop, false);
+  assert.equal(job(ticket).canSteer, false);
+  turns[1].finish('暂停');
+  await waitFor(() => job(ticket).status === 'held');
+  await act(ticket, 'resume');
+  await waitFor(() => turns.length === 3);
+  const events = center.events(id), current = job(ticket);
+  assert.ok(current.canStop && current.canSteer);
+  turns[1].emit('error', '迟到的错误');
+  ack.resolve();
+  await pending;
+  assert.deepEqual(center.events(id), events);
+  assert.equal(job(ticket).updatedAt, current.updatedAt);
+  assert.ok(!snapshot().paused);
+  turns[2].finish();
+  await waitFor(() => job(ticket).status === 'review');
+});
+
+test('controls from a previous turn cannot interrupt, steer, resume or release a reused session', async t => {
+  const { create, command, enqueue, turns, job } = await fixture(t);
+  const ticket = create('反复恢复');
+  await enqueue(ticket);
+  await command('start');
+  await waitFor(() => turns.length === 1);
+  const control = ({ id, controlRevision }, action) => command('jobs/' + id + '/' + action, { controlRevision, text: '说明' });
+  const running = job(ticket);
+  await control(running, 'stop');
+  await waitFor(() => job(ticket).status === 'held');
+  const held = job(ticket);
+  await control(held, 'resume');
+  await waitFor(() => turns.length === 2);
+  assert.equal(turns[1].id, turns[0].id);
+  await assert.rejects(control(running, 'steer'), { status: 409 });
+  await assert.rejects(control(running, 'stop'), { status: 409 });
+  assert.deepEqual(turns[1].instructions, []);
+  await control(job(ticket), 'stop');
+  await waitFor(() => job(ticket).status === 'held');
+  await assert.rejects(control(held, 'resume'), { status: 409 });
+  await assert.rejects(control(held, 'handoff'), { status: 409 });
+  await control(job(ticket), 'handoff');
+  assert.equal(job(ticket).status, 'handed');
 });
 
 test('existing manual lease blocks dispatch and cancel frees a queued ticket', async t => {

@@ -25,11 +25,13 @@
 
 ### 原生工具与授权
 
-Claude Code 和 ACP 使用各自的原生工具修改代码、读写文件、运行命令、编译和验证游戏，均无需安装 Codex CLI。每轮的 MCP 连接只提供当前工单、附件、规则和授权等业务信息。看板负责调度、记录交付，并保留已有的 Git 代提交和项目验证流程。
+Codex、Claude Code 和 ACP 代理使用各自的原生工具读写文件、运行命令、编译和验证游戏。Claude Code 和 ACP 无需安装 Codex CLI。看板负责调度、记录交付、Git 代提交和项目验证。接单时，看板通过专用工具提供工单、附件、规则和授权。
 
-每轮先读取工单。`grant` 包含联网许可、路径范围和编辑器通道授权。Claude Code 可先只读分析，再申请写入范围和编辑器通道。持有写入和通道授权时，可使用已配置的额外目录。ACP 在分派时一次指定整单范围。支持[附加工作区](https://agentclientprotocol.com/protocol/v1/session-setup#additional-workspace-roots)的代理在创建或恢复会话时会收到本次授权的目录列表。
+每轮先读取工单。`grant` 包含联网许可、路径范围和编辑器通道授权。Codex 和 Claude Code 可先只读分析，再申请写入范围和编辑器通道。持有写入和通道授权时，可使用已配置的额外目录。ACP 在分派时一次指定整单范围。支持[附加工作区](https://agentclientprotocol.com/protocol/v1/session-setup#additional-workspace-roots)的代理在创建或恢复会话时会收到本次授权的目录列表。
 
-**只向可信代理分派可信工程。** Claude Code 获准自主使用原生工具。在 Windows 上，原生 Shell 以运行看板的本机用户权限执行。路径锁与编辑器通道用于协调任务，无法逐个拦截原生工具操作。需要强制隔离时，请在原生平台和操作系统中限制文件、命令和网络访问。模型服务可能收到工单、附件、代码和工具输出。要自行启动客户端，参见[外部 MCP 接单](MCP.md#中文)。
+平台管理原生工具、子 Agent 和扩展。子 Agent 与主 Agent 共用本轮工单的授权。聊需求时的写入规则见[聊聊需求](guide.md#聊聊需求)。
+
+**只向可信代理分派可信工程。** 原生 Shell 和插件的实际访问能力取决于平台配置和系统账户。路径锁与编辑器通道用于协调任务，无法逐个拦截原生工具操作。需要强制隔离时，请在原生平台和操作系统中限制文件、命令和网络访问。模型服务可能收到工单、附件、代码和工具输出。要自行启动客户端，参见[外部 MCP 接单](MCP.md#中文)。
 
 ### ACP 连接错误与自动重试
 
@@ -59,7 +61,7 @@ Claude Code 和 ACP 使用各自的原生工具修改代码、读写文件、运
 
 重启当前实例，在需求中选择 **Studio ACP**，指定整单资源范围并分派。请先确认代理可以自主执行任务。
 
-**每轮首次成功读单前**，看板仅为当前会话中已提供的 `questboard_read` 和 `questboard_guide` 选择单次允许（`allow_once`）。请求必须用结构化字段标明 MCP 服务器 `questboard` 和工具名。自由文本标题不能作为授权依据。其他工具须等本轮成功读单后才能按授权申请单次允许。看板不会授予永久权限。
+ACP 代理请求审批时，看板只对当前会话、当前轮次内符合授权的请求选择单次允许（`allow_once`）。看板不会授予永久权限。代理自行执行的原生工具仍沿用平台权限。
 
 模型沿用代理默认值。可用不同 ID 添加多个代理，`limit` 限制单个平台的并发数。仅当代理支持 [session/load](https://agentclientprotocol.com/protocol/v1/session-setup) 并能在恢复时重新绑定本轮工具，才设置 `resume: true`。恢复会话时仍按整单分配资源。配置无效或重名会阻止启动。不要在参数中写令牌或提交本机配置。`agents.json` 仅用于外部 MCP 人工接单。
 
@@ -67,7 +69,7 @@ Claude Code 和 ACP 使用各自的原生工具修改代码、读写文件、运
 
 用运行看板的账户安装并登录 [Google Antigravity 官方 CLI](https://antigravity.google/docs/cli/acp/)，用 [`agy login --status`](https://antigravity.google/docs/cli/reference/) 检查登录状态。看板会复用该登录并启动 [`agy acp --disable-telemetry`](https://antigravity.google/docs/ide/extensions/acp/)，无需手动启动 ACP。
 
-重启看板后，若在 PATH、Windows 的 `%LOCALAPPDATA%\agy\bin` 或 `~/.local/bin` 找到 CLI，会自动注册，无需创建配置。
+重启看板后，若在 PATH、Windows 的 `%LOCALAPPDATA%\agy\bin` 或 `~/.local/bin` 找到 CLI，会自动注册，无需创建配置。自动注册时沿用看板的并发设置。下方手动配置中的 `"limit": 1` 会将该平台限制为一次执行一单，删除该字段即可沿用看板的并发设置。
 
 **可选手动覆盖**　在数据目录的 `runners.json` 的 `acp` 下添加 `antigravity`，保留已有条目。将 `command` 替换为 `agy` 可执行文件的绝对路径。重启这份看板，在需求中选择 **Google Antigravity** 并分派。
 
@@ -108,11 +110,13 @@ QuestBoard runs your installed [CLI](https://code.claude.com/docs/en/cli-referen
 
 ### Native tools and permissions
 
-Claude Code and ACP agents use their own tools to edit code, access files, run commands, build and test the game. Neither requires the Codex CLI. Each turn’s MCP connection provides ticket data, attachments, instructions and grants only. QuestBoard schedules jobs, records deliveries and retains its existing Git and project validation workflows.
+Codex, Claude Code and ACP agents use their native tools to access files, run commands, build and test the game. Claude Code and ACP work independently of the Codex CLI. QuestBoard schedules jobs, records deliveries, manages Git commits and validates changes. Dedicated board tools provide ticket data, attachments, instructions and grants.
 
-Read the ticket at the start of each turn. The `grant` includes network permission, reserved paths and the editor slot. Claude Code can analyze in a read-only phase and then request write access and the editor slot. With both grants, it can use configured extra folders. ACP reserves resources for the whole job at dispatch. Agents that advertise [additional workspace roots](https://agentclientprotocol.com/protocol/v1/session-setup#additional-workspace-roots) receive the current directory grants on session creation or load.
+Read the ticket at the start of each turn. The `grant` includes network permission, reserved paths and the editor slot. Codex and Claude Code can analyze in a read-only phase and then request write access and the editor slot. With both grants, they can use configured extra folders. ACP reserves resources for the whole job at dispatch. Agents that advertise [additional workspace roots](https://agentclientprotocol.com/protocol/v1/session-setup#additional-workspace-roots) receive the current directory grants on session creation or load.
 
-**Use trusted agents and projects only.** Claude Code can use its native tools autonomously. On Windows, native shells run with the permissions of the user running QuestBoard. Path locks and editor slots coordinate jobs. They cannot intercept individual tool operations. Configure the provider and operating system if you need enforced restrictions on files, commands or network access. Tickets, attachments, code and tool output may reach the provider. To launch clients yourself, see [external MCP claims](MCP.md#english).
+Providers manage their native tools, subagents and extensions. Subagents work within the parent agent's grant for the current turn. See [Discuss ideas](guide.en.md#discuss-ideas) for chat editing rules.
+
+**Use trusted agents and projects only.** Native shell and plugin access depends on the provider's settings and the system account. Path locks and editor slots coordinate jobs. They cannot intercept individual tool operations. Configure the provider and operating system if you need enforced restrictions on files, commands or network access. Tickets, attachments, code and tool output may reach the provider. To launch clients yourself, see [external MCP claims](MCP.md#english).
 
 ### ACP connection errors and retries
 
@@ -128,7 +132,7 @@ Create `runners.json` in this instance’s data directory (`data/` by default, `
 
 Restart this instance, select **Studio ACP** on a ticket, assign resources for the whole job and dispatch. Confirm the agent can work autonomously before dispatch.
 
-**Before the first successful ticket read each turn**, QuestBoard can grant `allow_once` only for `questboard_read` and `questboard_guide` exposed to the active session. Structured fields must identify the `questboard` MCP server and the tool. Free-text titles cannot authorize a request. Other tools require a successful ticket read before they can receive one-time approval under the current grant. QuestBoard never grants permanent approval.
+When an ACP agent requests approval, QuestBoard selects `allow_once` only for requests within the scope of the active session and turn. QuestBoard never grants permanent approval. The provider controls tools that run without requesting approval.
 
 ACP uses the agent’s default model. Use distinct IDs for multiple agents and `limit` to cap concurrent jobs per provider. Set `resume: true` only if the agent supports [session/load](https://agentclientprotocol.com/protocol/v1/session-setup) and rebinds current tools on resume. Resumed jobs still reserve resources for the whole job. Invalid definitions or duplicate IDs prevent startup. `agents.json` is reserved for manual external MCP queues.
 
@@ -136,6 +140,6 @@ ACP uses the agent’s default model. Use distinct IDs for multiple agents and `
 
 Install and sign in to the [official Antigravity CLI](https://antigravity.google/docs/cli/acp/) as the user running QuestBoard. Check [`agy login --status`](https://antigravity.google/docs/cli/reference/). QuestBoard reuses that login and starts [`agy acp --disable-telemetry`](https://antigravity.google/docs/ide/extensions/acp/) for you.
 
-Restart QuestBoard. It automatically registers the CLI found on PATH, in `%LOCALAPPDATA%\agy\bin` on Windows or in `~/.local/bin`.
+Restart QuestBoard. It automatically registers the CLI found on PATH, in `%LOCALAPPDATA%\agy\bin` on Windows or in `~/.local/bin`. An automatically detected CLI uses the board's concurrency settings. The optional `"limit": 1` in the example restricts this provider to one job at a time. Omit it to use the board's settings.
 
 **Optional override.** Add [the `acp.antigravity` entry above](#接入-google-antigravity) to `runners.json`, preserving other agents. Replace `command` with the absolute path to the `agy` executable. Restart this board, select **Google Antigravity** on a ticket and dispatch.

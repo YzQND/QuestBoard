@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { asset, key, overlap, readOnly } from './resources.mjs';
+import { asset, key, overlap, readOnly, sharedWrites } from './resources.mjs';
 import { runtimePath, storedPath, versionPaths } from './paths.mjs';
 
 function demand(condition, message) {
@@ -10,11 +10,39 @@ export const laneStates = ['loading', 'testing', 'checking'];
 export const busyVersions = ['preparing', ...laneStates, 'publishing'];
 const closed = "('merged','abandoned','superseded','empty','canceled')";
 const pendingBuild = "json_extract(data,'$.buildPending')=1";
+const pendingPublication = `state NOT IN ${closed} AND (state='publishing'
+  OR (state='passed' AND json_extract(data,'$.interrupted')=1)
+  OR json_extract(data,'$.plan.externalHead') IS NOT NULL)`;
+// Keep the latest round tied to both the installation's isolation space
+// and the actual submission. A manual resubmission has no Git receipt here.
+const currentRound = `v.job=(SELECT max(job) FROM versions WHERE ticket=t.id)
+  AND json_extract(v.data,'$.space')=(SELECT space FROM isolation WHERE project=t.project)
+  AND json_extract(v.data,'$.undoneBy') IS NULL
+  AND v.job=(SELECT job FROM events WHERE ticket=t.id AND action='submit' ORDER BY id DESC LIMIT 1)`;
+// Undo/redo tickets describe a transition, not a durable prerequisite. Its
+// effective result belongs to the original ticket, including after a redo.
+const ordinaryTicket = `NOT EXISTS (SELECT 1 FROM history_drafts WHERE ticket=t.id)
+  AND NOT EXISTS (SELECT 1 FROM versions h WHERE h.ticket=t.id AND json_extract(h.data,'$.operation') IS NOT NULL)`;
+// Open tickets can be dispatched later. A manual claim or submission has no
+// isolated revision to verify, and repair tickets are represented by the source.
+const eligible = `t.status!='deleted' AND t.provider!='mcp' AND t.provider NOT LIKE 'mcp.%'
+  AND ${ordinaryTicket} AND NOT EXISTS (SELECT 1 FROM repairs WHERE ticket=t.id)
+  AND (t.status='open' OR EXISTS (SELECT 1 FROM versions v WHERE v.ticket=t.id AND (
+    (t.status='active' AND v.state='editing') OR (t.status IN ('review','done')
+      AND ${currentRound} AND v.state NOT IN ('abandoned','canceled')
+      AND (v.state!='empty' OR json_extract(v.data,'$.task.head') IS NOT NULL)))))`;
 const outstanding = `(state NOT IN ${closed} OR ${pendingBuild})`;
 export const managed = id => `EXISTS (SELECT 1 FROM versions v WHERE v.ticket=${id} AND ${outstanding})
   OR EXISTS (SELECT 1 FROM history_drafts h WHERE h.ticket=${id})
   OR EXISTS (SELECT 1 FROM repairs r JOIN versions v ON v.job=r.source
     WHERE r.ticket=${id} AND v.state='fixing')`;
+
+// Use the same transitive inputs for cycle checks and for resuming upstream work.
+export function upstreamTickets(graph, dependencies) {
+  const inputs = new Set(dependencies);
+  for (const id of inputs) for (const parent of graph.get(id) ?? []) inputs.add(parent);
+  return inputs;
+}
 
 function decode(row) {
   if (!row) return;
@@ -48,6 +76,8 @@ export class Versions {
       CREATE INDEX IF NOT EXISTS draft_source ON history_drafts(json_extract(data,'$.operation.ticket'));
       CREATE INDEX IF NOT EXISTS pending_reversals ON versions(json_extract(data,'$.operation.ticket'))
         WHERE state NOT IN ${closed};
+      CREATE INDEX IF NOT EXISTS restored_deliveries ON versions(json_extract(data,'$.operation.ticket'),job)
+        WHERE state='merged' AND json_extract(data,'$.operation.kind')='redo';
       CREATE INDEX IF NOT EXISTS pending_cache_cleanup ON versions(job)
         WHERE json_extract(data,'$.cacheCleanup.state')='pending';
       CREATE INDEX IF NOT EXISTS pending_main_build ON versions(project,ticket) WHERE ${pendingBuild};
@@ -124,6 +154,15 @@ export class Versions {
     return decode(this.db.prepare('SELECT * FROM versions WHERE job=?').get(job));
   }
 
+  // A fresh queue entry has no checkout yet. Requeued work, coordination
+  // and pending deliveries retain their branch until integration or withdrawal.
+  hasBranch(project) {
+    return !!this.db.prepare(`SELECT 1 FROM versions v JOIN jobs j ON j.id=v.job
+      WHERE v.project=? AND v.state NOT IN ${closed} AND (v.state!='editing'
+        OR j.status!='queued' OR json_extract(v.data,'$.parent') IS NOT NULL)
+      LIMIT 1`).get(project);
+  }
+
   latest(ticket) {
     return decode(this.db.prepare(`SELECT * FROM versions WHERE ticket=? AND state NOT IN ${closed}
       ORDER BY job DESC LIMIT 1`).get(ticket));
@@ -151,8 +190,8 @@ export class Versions {
 
   // Git may already have advanced while the build or its receipt is still pending.
   startBarriers(project) {
-    return this.db.prepare(`SELECT ticket FROM versions WHERE project=? AND (state='publishing'
-      OR (state='passed' AND json_extract(data,'$.interrupted')=1) OR ${pendingBuild}) ORDER BY job`)
+    return this.db.prepare(`SELECT ticket FROM versions WHERE project=?
+      AND ((${pendingPublication}) OR ${pendingBuild}) ORDER BY job`)
       .all(project).map(row => row.ticket);
   }
 
@@ -193,9 +232,20 @@ export class Versions {
       WHERE json_extract(data,'$.task.path') IN (?,?) AND state IN ${closed}`).run(now, now, path, storedPath(path));
   }
 
-  next(now = Date.now()) {
-    return decode(this.db.prepare(`SELECT * FROM versions WHERE state='waiting'
-      AND COALESCE(json_extract(data,'$.retryAt'),0)<=? ORDER BY updated,job LIMIT 1`).get(now));
+  next(now = Date.now(), integrating = null) {
+    // A no-change check can restore a dependency without advancing Git.
+    // Only these blocked deliveries are retried without a new HEAD.
+    const candidates = this.db.prepare(`SELECT * FROM versions v
+      WHERE ((state='waiting' AND COALESCE(json_extract(data,'$.retryAt'),0)<=?)
+        OR (state='blocked' AND json_extract(data,'$.awaitingInputs')=1))
+      AND project IS NOT ?
+      AND NOT EXISTS (SELECT 1 FROM versions p WHERE p.project=v.project AND p.state='publishing')
+      ORDER BY updated,job`);
+    const cache = new Map();
+    for (const row of candidates.iterate(now, integrating)) {
+      const v = decode(row);
+      if (!v.awaitingInputs || v.dependsOn.every(id => this.prerequisite(id, cache))) return v;
+    }
   }
 
   pendingCaches(now = Date.now()) {
@@ -214,18 +264,126 @@ export class Versions {
   }
 
   prerequisites(project) {
-    return this.db.prepare(`SELECT t.id,t.title,t.status FROM tickets t WHERE t.project=? AND t.status!='deleted'
-      AND (t.status NOT IN ('review','done') OR EXISTS (SELECT 1 FROM versions v WHERE v.ticket=t.id
-        AND v.job=(SELECT max(job) FROM versions WHERE ticket=t.id)
-        AND v.state NOT IN ('abandoned','canceled') AND json_extract(v.data,'$.undoneBy') IS NULL))
-      ORDER BY t.id DESC`).all(project);
+    return this.db.prepare(`SELECT t.id,t.title,t.status FROM tickets t
+      WHERE t.project=? AND ${eligible} ORDER BY t.id DESC`).all(project);
+  }
+
+  // New work uses the original ticket. Existing jobs keep the IDs in their
+  // receipts and follow the same original through prerequisite() below.
+  originalDependencies(ids) {
+    if (!ids.length) return ids;
+    this.sourceIds ??= this.db.prepare(`SELECT coalesce(v.ticket,d.value) AS id
+      FROM json_each(?) d LEFT JOIN repairs r ON r.ticket=d.value
+      LEFT JOIN versions v ON v.job=r.source AND v.state IN ('fixing','merged')`);
+    return [...new Set(this.sourceIds.all(JSON.stringify(ids)).map(row => row.id))];
+  }
+
+  previousDependencies(ticket) {
+    // A canceled attempt is not a delivery. A later manual submission, on
+    // the other hand, breaks the link just as it does for session resumption.
+    this.previousInputs ??= this.db.prepare(`SELECT json_extract(v.data,'$.dependsOn') AS deps
+      FROM versions v JOIN isolation i ON i.project=v.project
+      WHERE v.job=(SELECT job FROM events WHERE ticket=? AND action='submit' ORDER BY id DESC LIMIT 1)
+        AND json_extract(v.data,'$.space')=i.space AND v.state IN ('empty','merged','abandoned')`);
+    return JSON.parse(this.previousInputs.get(ticket)?.deps ?? '[]');
+  }
+
+  invalidPrerequisite(ticket) {
+    const [id] = this.originalDependencies([ticket]);
+    this.inputStatus ??= this.db.prepare(`SELECT t.status,${eligible} AS eligible,
+        (SELECT state FROM versions WHERE ticket=t.id ORDER BY job DESC LIMIT 1) AS state
+      FROM tickets t WHERE t.id=?`);
+    const row = this.inputStatus.get(id);
+    if (!row || row.status === 'deleted') return '前置需求 #' + id + ' 已删除，请取消排队并调整前置需求';
+    if (!row.eligible) return '前置需求 #' + id + ' 没有可用的独立交付，请恢复交付或取消排队并调整前置需求';
+    if (row.state === 'empty' && ['review','done'].includes(row.status))
+      return '请核对前置需求 #' + id + ' 的上游交付及验证结果';
+    return '';
+  }
+
+  // A repair inherits its source's dependencies even before dispatch. A
+  // no-change review continues to rely on the revisions it verified.
+  dependencyGraph(project) {
+    const rows = this.db.prepare(`SELECT v.ticket,json_extract(v.data,'$.dependsOn') deps,r.ticket AS repair,
+        json_extract(v.data,'$.repair.ticket') AS original
+      FROM versions v JOIN tickets t ON t.id=v.ticket LEFT JOIN repairs r ON r.source=v.job AND v.state='fixing'
+      WHERE v.project=? AND ((v.state NOT IN ${closed} AND (deps IS NOT NULL OR repair IS NOT NULL OR original IS NOT NULL))
+        OR (((v.state='empty' AND deps IS NOT NULL) OR (v.state='merged' AND original IS NOT NULL))
+          AND t.status IN ('review','done') AND ${currentRound}))`).all(project);
+    const graph = new Map();
+    for (const row of rows) {
+      graph.set(row.ticket, row.original ? [row.original] : JSON.parse(row.deps ?? '[]'));
+      if (row.repair) graph.set(row.repair, [row.ticket]);
+    }
+    return graph;
+  }
+
+  prerequisite(ticket, cache = new Map()) {
+    if (cache.has(ticket)) return cache.get(ticket);
+    cache.set(ticket, undefined);
+    const row = this.db.prepare(`SELECT v.job,v.state,json_extract(v.data,'$.repair.ticket') AS original
+      FROM versions v JOIN tickets t ON t.id=v.ticket
+      WHERE t.id=? AND ${ordinaryTicket} AND ${currentRound}
+        AND t.status IN ('review','done') AND v.state IN ('merged','empty')`).get(ticket);
+    if (!row || this.failedBuild(ticket)) return;
+    let receipt;
+    if (row.original) {
+      const source = this.prerequisite(row.original, cache);
+      if (source) receipt = { ...source, ticket };
+    } else if (row.state === 'empty') {
+      const v = this.get(row.job);
+      if (v.task?.head && this.validReview(v, v.verified, cache)) {
+        receipt = { ticket, branch: v.task.targetBranch, commitId: v.task.head };
+      }
+    } else receipt = this.mergedReceipt(ticket, row.job);
+    cache.set(ticket, receipt);
+    return receipt;
+  }
+
+  reviewInputs(v, cache = new Map()) {
+    const inputs = (v.dependsOn ?? []).map(id => this.prerequisite(id, cache) ?? { ticket: id });
+    if (!v.task?.targetBranch) return inputs;
+    // Reopening a merged ticket for QA does not replace the code it tested.
+    const previous = this.db.prepare(`SELECT job FROM versions WHERE ticket=? AND job<? AND state='merged'
+      AND json_extract(data,'$.space')=? AND json_extract(data,'$.task.targetBranch')=?
+      ORDER BY job DESC LIMIT 1`).get(v.ticket, v.job, v.space, v.task.targetBranch);
+    // A diagnostic round can report no changes against its own failed build.
+    // failedBuild() still gates acceptance and use by every other ticket.
+    if (previous) inputs.push(this.mergedReceipt(v.ticket, previous.job, { allowPendingBuild: true }) ?? { ticket: v.ticket });
+    return inputs;
+  }
+
+  validReview(v, verified, cache) {
+    const inputs = this.reviewInputs(v, cache);
+    // Old reviews did not store the ancestry check. Only an exact baseline
+    // proves an input without having to launch Git from this transaction.
+    if (!verified) return inputs.every(r => r.commitId && r.commitId === v.task?.head && r.branch === v.task.targetBranch);
+    return inputs.every(r => r.commitId) && JSON.stringify(inputs) === JSON.stringify(verified);
+  }
+
+  mergedReceipt(ticket, job, { allowPendingBuild = false } = {}) {
+    // A repair and its source share a commit. Only the source receives undo records.
+    const last = this.db.prepare(`SELECT s.job,s.ticket,json_extract(s.data,'$.task.targetBranch') branch,
+        json_extract(s.data,'$.merged') AS commitId
+      FROM versions v JOIN versions s ON s.job=coalesce(json_extract(v.data,'$.repair.job'),v.job)
+      WHERE v.job=? AND s.state='merged' AND json_extract(s.data,'$.undoneBy') IS NULL
+        AND (? OR json_extract(s.data,'$.buildPending') IS NOT 1)`).get(job, +allowPendingBuild);
+    if (!last?.commitId) return;
+    // An undo can reach Git before its SQLite receipt marks the original as undone.
+    if (this.db.prepare(`SELECT 1 FROM versions WHERE ${pendingPublication}
+      AND json_extract(data,'$.operation.kind')='undo'
+      AND json_extract(data,'$.operation.ticket')=? LIMIT 1`).get(last.ticket)) return;
+    // After a redo, the original commit is also an ancestor of the undone state.
+    const redo = this.db.prepare(`SELECT json_extract(data,'$.merged') AS commitId, ${pendingBuild} AS building
+      FROM versions WHERE state='merged' AND json_extract(data,'$.operation.kind')='redo'
+        AND json_extract(data,'$.operation.ticket')=? AND EXISTS (
+          SELECT 1 FROM json_each(versions.data,'$.operation.jobs') WHERE value=?)
+      ORDER BY job DESC LIMIT 1`).get(last.ticket, last.job);
+    if (!redo?.building) return { ticket, branch: last.branch, commitId: redo?.commitId ?? last.commitId };
   }
 
   satisfied(ticket) {
-    const last = this.db.prepare(`SELECT t.status,v.state,json_extract(v.data,'$.undoneBy') undone
-      FROM versions v JOIN tickets t ON t.id=v.ticket WHERE v.ticket=? ORDER BY v.job DESC LIMIT 1`).get(ticket);
-    return !!last && ['review','done'].includes(last.status) && ['merged','empty'].includes(last.state) &&
-      !last.undone && !this.failedBuild(ticket);
+    return !!this.prerequisite(ticket);
   }
 
   edit(v, state, patch, now) {
@@ -259,7 +417,12 @@ export class Versions {
       incoming: source.tip, base: source.plan.base, seed: source.plan.candidate,
       conflicts: source.plan.conflicts, files: source.files, sources: source.sources };
     const data = { cwd: config.cwd, engineProfile: config.engineProfile, space, parent: prior?.job, repair, files: prior?.files ?? [] };
-    if (config.dependsOn?.length) data.dependsOn = config.dependsOn;
+    const dependsOn = prior?.dependsOn ?? source?.dependsOn ?? config.dependsOn;
+    if (dependsOn?.length) {
+      const inputs = upstreamTickets(this.dependencyGraph(project), dependsOn);
+      demand(!inputs.has(ticket.id), '前置需求形成循环，请调整依赖关系');
+      data.dependsOn = dependsOn;
+    }
     if (config.kind !== 'history') {
       data.slotOwner = prior?.slotOwner ?? source?.slotOwner ?? this.failedBuild(ticket.id)?.slotOwner ?? ticket.id;
       // A failed repair build is recorded on both tickets. Only one of
@@ -366,14 +529,42 @@ export class Versions {
       ON json_extract(s.data,'$.undoneBy')=u.job WHERE u.ticket=? LIMIT 1`).get(ticket),
       '仍有需求依赖这份撤销记录，请先恢复改动');
     if (action === 'claim' || action === 'delete') demand(!v && !repair, '该需求有关联的独立工作区，请从工程与版本处理');
-    if (action === 'accept') demand(!v && !repair, '交付尚未合入，请在「工程与版本」查看进度');
+    if (action === 'accept') {
+      demand(!v && !repair, '交付尚未合入，请在「工程与版本」查看进度');
+      const review = decode(this.db.prepare(`SELECT * FROM versions WHERE job=(
+        SELECT job FROM events WHERE ticket=? AND action='submit' ORDER BY id DESC LIMIT 1)
+        AND state='empty'`).get(ticket));
+      demand(!review || this.validReview(review, review.verified), '前置需求或历史交付已变化，请退回后重新验证');
+    }
     if (action === 'reopen' && v) {
-      demand(v.state !== 'passed' || !v.interrupted, '请先核对上次合入，重试合入或重新组合');
+      demand(!v.plan?.externalHead && (v.state !== 'passed' || !v.interrupted), '请先核对上次合入，重试合入或重新组合');
       demand(!v.operation, '撤销或恢复请在工程与版本中验证或撤回交付');
       demand(!busyVersions.includes(v.state) && v.state !== 'fixing', '请先结束验证或处理关联的合并需求');
       this.edit(v, 'returned', { reason: '已退回，下一轮沿用原任务分支', evidence: null }, now);
     }
-    if (action === 'reopen') demand(!this.pendingOperation(ticket), '请先合入或撤回关联的撤销或恢复交付');
+    if (action === 'reopen') {
+      demand(!this.pendingOperation(ticket), '请先合入或撤回关联的撤销或恢复交付');
+      this.guardInputs(ticket);
+    }
+  }
+
+  // A recovery can still need the original inputs after Git advanced. Reopening
+  // one would strand both jobs behind the unresolved publication's barrier.
+  guardInputs(ticket) {
+    const busy = this.db.prepare(`WITH RECURSIVE inputs(ticket) AS (
+      SELECT d.value FROM versions v JOIN jobs j ON j.id=v.job, json_each(v.data,'$.dependsOn') d
+        WHERE v.project=(SELECT project FROM tickets WHERE id=?)
+          AND ((${pendingPublication}) OR (v.state='editing' AND j.status='starting'))
+      UNION
+      SELECT d.value FROM inputs i JOIN tickets t ON t.id=i.ticket JOIN versions v ON v.ticket=t.id,
+        json_each(v.data,'$.dependsOn') d
+        WHERE v.state='empty' AND t.status IN ('review','done') AND ${currentRound}
+      UNION
+      SELECT json_extract(v.data,'$.repair.ticket') FROM inputs i JOIN tickets t ON t.id=i.ticket
+        JOIN versions v ON v.ticket=t.id WHERE v.state='merged' AND json_extract(v.data,'$.repair.job') IS NOT NULL
+          AND t.status IN ('review','done') AND ${currentRound}
+    ) SELECT 1 FROM inputs WHERE ticket=? LIMIT 1`).get(ticket, ticket);
+    demand(!busy, '后续需求正在启动或合入，请完成版本核对后再操作前置需求');
   }
 
   recover(now) {
@@ -393,12 +584,18 @@ export class Versions {
 }
 
 export function assetBlockers(job, locks) {
-  if (!job.isolated || readOnly(job)) return [];
-  return locks.filter(lock => lock.project === job.project && lock.ticket !== job.ticket && lock.ticket !== job.repairOf &&
-    (job.exclusive || job.paths.some(p => overlap(key(p), key(lock.path)))));
+  if (readOnly(job)) return [];
+  const roots = sharedWrites(job);
+  return locks.filter(lock => {
+    if (lock.ticket === job.ticket) return false;
+    if (lock.cwd) return roots.some(root => overlap(root, key(lock.cwd + '/' + lock.path)));
+    return job.isolated && lock.project === job.project && lock.ticket !== job.repairOf &&
+      (job.exclusive || job.paths.some(p => overlap(key(p), key(lock.path))));
+  });
 }
 
 export function assetWait(job, locks) {
   const [other] = assetBlockers(job, locks);
+  if (other?.cwd) return '共享文件等待交付 · 等待 #' + other.ticket + ' 释放 ' + other.path;
   return other ? '资产保留至合入 · 等待 #' + other.ticket + ' 释放 ' + other.path : '';
 }

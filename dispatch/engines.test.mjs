@@ -8,7 +8,8 @@ import { validateRequest } from './brief.mjs';
 import { cleanTaskCache } from './cache.mjs';
 import { Center } from './center.mjs';
 import { engineName, engineProfile, sameChannel } from './engines.mjs';
-import { asset, conflict } from './resources.mjs';
+import { asset, chatConflict, conflict } from './resources.mjs';
+import { assetBlockers } from './versions.mjs';
 
 function folder(t) {
   const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), 'qb-engine-'));
@@ -210,6 +211,154 @@ test('legacy UE settings can be saved with a returned delivery without changing 
     });
     assert.throws(() => save({ engine: 'Godot' }), /待处理交付/);
   } finally { upgraded.close(); }
+});
+
+test('retained files and chats see external editor writes even for isolated jobs', () => {
+  const locked = { ticket: 1, project: 1, cwd: 'Games', path: 'Tools/Cache/data.bin' };
+  const job = { ticket: 2, project: 2, cwd: 'Elsewhere', paths: ['Source'], ue: true,
+    channelRoots: 'Temp\nGames/Tools' };
+  for (const isolated of [false, true]) {
+    const editor = { ...job, isolated };
+    assert.deepEqual(assetBlockers(editor, [locked]), [locked]);
+    assert.equal(chatConflict(editor, ['Games/Tools/Cache']), true);
+    assert.equal(chatConflict(editor, ['Elsewhere']), !isolated);
+    assert.equal(chatConflict(editor, ['Elsewhere/Other']), false);
+    assert.equal(chatConflict({ ...editor, ue: false }, ['Games']), false);
+    assert.deepEqual(assetBlockers({ ...editor, ue: false }, [locked]), []);
+    assert.equal(chatConflict({ ...editor, dynamic: true, paths: [] }, ['Games']), false);
+  }
+});
+
+test('manual claims and chat admission check the same extra editor directories in both orders', t => {
+  const { store } = fixture(t);
+  const settings = { cwd: folder(t), mode: 'manual', provider: 'test', model: '', channelRoots: folder(t) };
+  const project = store.createProject({ name: 'Editor' }).id;
+  const other = store.createProject({ name: 'Tools' }).id;
+  store.control(q => {
+    q.save(project, settings);
+    const id = q.holdWrite(other, 'chat', 1, settings.channelRoots);
+    assert.match(q.manualConflict(project), /对话/);
+    q.finishWrite(id);
+    assert.equal(q.manualConflict(project), '');
+  });
+  const ticket = store.create({ project, title: 'Editor', description: 'Test' });
+  store.action(ticket.id, 'claim', { actor: 'Tester' });
+  assert.equal(store.control(q => q.canWriteChat(other, settings.channelRoots)), false);
+});
+
+// Stop at the Git worker boundary to inspect which side acquired the lane.
+function validation(t) {
+  const { store, center } = fixture(t);
+  const game = store.createProject({ name: 'Game' }).id;
+  const tools = store.createProject({ name: 'Tools' }).id;
+  const settings = { mode: 'hybrid', provider: 'test', model: '', engine: 'unreal' };
+  const cwd = folder(t), dir = folder(t);
+  const channelRoots = join(dir, 'Output');
+  mkdirSync(channelRoots);
+  store.control(q => {
+    q.save(game, { ...settings, cwd, channelRoots, isolated: true });
+    q.save(tools, { ...settings, cwd: dir });
+  });
+  const job = (project, title, paths, dynamic = false) => {
+    const row = store.create({ project, title, description: title });
+    return store.control((q, tx) => {
+      q.enqueue(row, { ...q.settings(project), paths, dynamic, ue: false, kind: 'once' }, tx.now);
+      return q.current().find(j => j.ticket === row.id);
+    });
+  };
+  const start = j => store.control((q, tx) => {
+    tx.take(j);
+    q.update(j, 'starting', '', tx.now);
+    q.update(q.job(j.id), 'running', '', tx.now, 'session-' + j.id);
+    return q.job(j.id);
+  });
+  const review = j => store.control((q, tx) => {
+    tx.finish(j, 'Ready', 'Tested');
+    q.update(j, 'review', '', tx.now);
+  });
+  const delivery = start(job(game, 'Delivery', ['Game.cpp']));
+  review(delivery);
+  const v = store.control((q, tx) => q.versions.edit(q.versions.get(delivery.id), 'ready',
+    { plan: { candidate: 'candidate' } }, tx.now));
+  center.workshop.load = async row => row.state;
+  const load = () => center.workshop.perform('load', { project: game, cwd, job: v.job, updated: v.updated,
+    revision: store.get(v.ticket).revision, candidate: v.plan.candidate });
+  const request = () => {
+    const reader = start(job(tools, 'Reader', [], true));
+    store.control((q, tx) => q.release(reader, tx.now, { ue: true, paths: ['Common.cpp'], reason: 'Editor' }));
+    return reader;
+  };
+  const snapshot = j => center.snapshot(tools).jobs.find(row => row.id === j.id);
+  return { store, center, tools, job, start, review, delivery, load, request, snapshot };
+}
+
+test('verification and a non-editor writer exclude each other in an extra directory in either order', async t => {
+  const { job, start, tools, review, load, snapshot, delivery } = validation(t);
+  const writer = start(job(tools, 'Writer', ['Output/A.cpp']));
+  await assert.rejects(load(), /通道/);
+  review(writer);
+  assert.equal(await load(), 'loading');
+  assert.deepEqual(snapshot(job(tools, 'Next', ['Output/B.cpp'])).waitingFor, [delivery.ticket]);
+  assert.deepEqual(snapshot(job(tools, 'Elsewhere', ['Source/B.cpp'])).waitingFor, []);
+});
+
+test('only a runnable editor request goes ahead of manual verification', async t => {
+  const { center, request, load, snapshot, delivery } = validation(t);
+  const reader = request();
+  center.paused = false;
+  await assert.rejects(load(), /通道/);
+  center.pause('Manual');
+  assert.equal(await load(), 'loading');
+  assert.deepEqual(snapshot(reader).waitingFor, [delivery.ticket]);
+});
+
+test('a waiter on another project’s unfinished shared file cannot stall verification', async t => {
+  const { center, store, job, start, tools, request, snapshot, load } = validation(t);
+  const owner = start(job(tools, 'Owner', ['Common.cpp'], true));
+  store.control((q, tx) => {
+    q.saveGit(owner.id, { pending: [['Common.cpp', 'stamp']] });
+    q.release(owner, tx.now);
+    q.update(q.job(owner.id), 'held', 'Paused', tx.now);
+  });
+  center.paused = false;
+  assert.deepEqual(snapshot(request()).waitingFor, [owner.ticket]);
+  assert.equal(await load(), 'loading');
+});
+
+test('upgrade preserves an uncertain build across restart without blocking unrelated engines', async t => {
+  const file = join(folder(t), 'upgrade.sqlite');
+  const original = new Store(file);
+  const project = original.createProject({ name: 'Game' }).id;
+  const ticket = original.create({ project, title: 'Build', description: 'Compile' });
+  const opts = { cwd: folder(t), mode: 'hybrid', provider: 'test', model: '', isolated: true, engine: 'UE' };
+  try {
+    original.control((q, tx) => {
+      q.save(project, opts);
+      q.enqueue(ticket, { ...opts, paths: ['Source'], ue: true, kind: 'once' }, tx.now);
+      const [job] = q.current();
+      q.update(job, 'review', '', tx.now);
+      q.versions.edit(q.versions.get(job.id), 'merged', { buildPending: true, mainBuild: { uncertain: true } }, tx.now);
+      q.db.exec('DROP TABLE external_writes; ALTER TABLE jobs DROP COLUMN controlRevision');
+    });
+  } finally { original.close(); }
+
+  const store = new Store(file);
+  const center = new Center(store);
+  const other = folder(t);
+  try {
+    center.start();
+    const [hold] = center.snapshot(project).uncertainWrites;
+    assert.equal(hold.kind, 'build');
+    assert.equal(store.control(q => q.writeBusy({ cwd: other, engineProfile: 'unreal' }, true)), true);
+    assert.equal(store.control(q => q.writeBusy({ cwd: other, engineProfile: 'unity' }, true)), false);
+    assert.equal(store.control(q => q.canWriteChat(project, opts.cwd)), false);
+    await center.command('/api/center/release-write', { project, id: hold.id, confirmed: true });
+    assert.equal(store.control(q => q.buildBusy()), false);
+    assert.ok(store.control(q => q.versions.failedBuild(ticket.id)));
+  } finally { await center.close(); store.close(); }
+  const again = new Store(file);
+  try { assert.deepEqual(again.control(q => q.uncertainWrites(project)), []); }
+  finally { again.close(); }
 });
 
 test('detecting UE during a manual claim keeps the channel and cache protections', t => {

@@ -14,7 +14,7 @@ test('automatic ACP registration is optional and respects manual overrides', () 
   assert.equal(autoRegister(local, undefined), false);
   assert.equal(local.has('antigravity'), false);
   assert.equal(autoRegister(local, process.execPath), true);
-  assert.equal(local.get('antigravity').limit, 1);
+  assert.equal(local.get('antigravity').limit, undefined);
   assert.equal(local.get('antigravity').resume, true);
   const manual = { name: 'Custom' };
   local.set('antigravity', manual);

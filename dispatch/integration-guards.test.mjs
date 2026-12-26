@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { repo } from './fixture.mjs';
 import { commitGit } from './git.mjs';
+import { LocalChanges } from './monitor.mjs';
 import { openTask, plan, publish } from './worktrees.mjs';
 
 const file = 'Source/A.cpp';
@@ -18,6 +19,25 @@ function fixture(t) {
   };
   return { ...r, open, freeze };
 }
+
+test('a forced refresh during a scan sees external staging and coalesces waiting readers', async t => {
+  const { cwd, git, write } = fixture(t);
+  const scans = new LocalChanges();
+  t.after(() => scans.close());
+  write(file, 'external');
+  const old = await scans.scan(cwd);
+  assert.equal(old.changes[0].staged, false);
+  const entry = scans.entries.get(cwd);
+  // Simulate a scan that read the index before git add but has not replied yet.
+  const reply = Promise.withResolvers();
+  entry.pending = reply.promise.finally(() => { entry.pending = null; });
+  git('add', '--', file);
+  const requests = [scans.scan(cwd, true), scans.scan(cwd, true)];
+  reply.resolve(old);
+  const [first, second] = await Promise.all(requests);
+  assert.equal(first.changes[0].staged, true);
+  assert.equal(first, second);
+});
 
 test('a recreated main cannot revive removed changes before the initial combination or on a return', t => {
   const { git, write, open, freeze } = fixture(t);
@@ -75,6 +95,25 @@ test('a mainline rename cannot redirect an edit into an unregistered path', t =>
   assert.deepEqual(candidate.conflicts, [file]);
   assert(!candidate.delta.includes(next));
   assert.match(read(next), /^one/);
+});
+
+test('a union attribute cannot silently combine conflicting text in an ordinary delivery', t => {
+  const { git, write, open, freeze } = fixture(t);
+  write('.gitattributes', '*.cpp merge=union\n');
+  git('add', '.gitattributes');
+  git('commit', '-qm', 'union');
+  const task = open(1);
+  write(file, 'agent\n', task.path);
+  const delivery = freeze(task, [file]);
+  write(file, 'producer\n');
+  git('commit', '-qam', 'producer');
+  assert.throws(() => plan(delivery), /union/);
+  git('rm', '-q', '.gitattributes');
+  git('commit', '-qm', 'remove attribute');
+  git('config', 'merge.default', 'union');
+  assert.throws(() => plan(delivery), /union/);
+  git('config', 'merge.default', 'text');
+  assert.deepEqual(plan(delivery).conflicts, [file]);
 });
 
 test('a clean candidate must stay in scope and add no markers, allowing existing lines and headings', t => {

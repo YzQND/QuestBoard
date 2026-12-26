@@ -148,6 +148,13 @@ test('editing passes a numeric revision and requires an explicit version', async
     url: '/api/tickets/3/edit',
     body: { actor: '场景 Agent', revision: 5, reopenReason: '修正遮挡' },
   });
+  await assert.rejects(run('accept', '3'), /--revision/);
+  await assert.rejects(run('reopen', '3', '--text', '再次调整'), /--revision/);
+  assert.deepEqual(await run('accept', '3', '--revision', '7'), {
+    method: 'POST',
+    url: '/api/tickets/3/accept',
+    body: { actor: '场景 Agent', revision: 7 },
+  });
   await assert.rejects(run('delete', '3'), /--revision/);
   assert.deepEqual(await run('delete', '3', '--revision', '6'), {
     method: 'POST',

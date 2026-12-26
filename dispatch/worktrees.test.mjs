@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { repo } from './fixture.mjs';
 import { startPhase, endPhase } from './isolated.mjs';
 import { beginGit, commitGit } from './git.mjs';
+import { checkUnpublished } from './reverse.mjs';
 import { inspect, openTask, plan, loadVerification, confirmVerification, publish, retireTask } from './worktrees.mjs';
 import { scanFiles, openFile, saveFile, commitFiles, folderFiles } from './files.mjs';
 
@@ -67,6 +68,12 @@ test('two worktrees edit one cpp while a reusable verification checkout sees onl
   assert.equal(read('local.txt'), 'human');
   unlinkSync(join(cwd, 'local.txt'));
   assert.equal(publish(va), va.plan.candidate);
+  assert.throws(() => plan(va), /已进入目标分支/);
+  assert.throws(() => publish({ ...va, requirements: [{ ticket: 99 }] }), /前置需求/);
+  const external = checkUnpublished({ ...va, recheck: true });
+  assert.equal(external.target, before.head);
+  assert.equal(external.externalHead, va.tip);
+  assert.equal(publish({ ...va, interrupted: true, task: { ...va.task, name: 'retired' } }), va.plan.candidate);
   assert.equal(read(file), first);
   write(file, second, b.path);
   const vb = context(b, 2);
@@ -83,6 +90,45 @@ test('two worktrees edit one cpp while a reusable verification checkout sees onl
   assert.equal(publish(vb), vb.plan.candidate);
   assert.equal(read(file), first.replace('five', 'B'));
   assert.equal(git('status', '--porcelain'), '');
+});
+
+test('publishing leaves producer docs unstaged but refuses staged, overlapping or unrelated non-doc changes', t => {
+  const { cwd, git, write, read } = repo(t);
+  const args = { cwd, space: '0123456789abcdef', job: 31, standards: [] };
+  const draft = 'docs/Drafts/notes.md', guide = 'docs/standards/程序制作标准.md';
+  const file = 'docs/other.md', source = 'Source/A.cpp';
+  write(draft, 'chat draft');
+  write(guide, 'local revision');
+  const task = openTask(args);
+  assert.equal(read(guide, task.path), '# Code');
+  assert.equal(existsSync(join(task.path, draft)), false);
+  write(source, 'new title', task.path);
+  write(file, 'delivered notes', task.path);
+  const files = [source, file];
+  const tip = commitGit(task.path, { head: task.head, branch: task.name, dirty: [] }, files, 'work', { origin: cwd });
+  const v = { ...args, task, files, tip, id: args.job, ticket: args.job };
+  v.plan = plan(v);
+  v.evidence = v.plan;
+  git('add', '--', draft);
+  assert.throws(() => publish(v), /本地改动/);
+  assert.equal(git('show', ':' + draft), 'chat draft');
+  git('restore', '--staged', '--', draft);
+  write('docs-extra/test.md', 'outside');
+  assert.throws(() => publish(v), /本地改动/);
+  unlinkSync(join(cwd, 'docs-extra/test.md'));
+  write(file, 'producer edit');
+  assert.throws(() => publish(v), /本地改动/);
+  assert.equal(read(file), 'producer edit');
+  assert.equal(git('rev-parse', 'HEAD'), task.head);
+  unlinkSync(join(cwd, file));
+  assert.equal(publish(v), v.plan.candidate);
+  assert.equal(read(file), 'delivered notes');
+  assert.equal(read(source), 'new title');
+  assert.equal(read(draft), 'chat draft');
+  assert.equal(read(guide), 'local revision');
+  assert.equal(git('show', 'HEAD:' + guide), '# Code');
+  assert.equal(git('diff', '--cached', '--name-only'), '');
+  assert.deepEqual(new Set(scanFiles({ cwd, locks: [] }).changes.map(c => c.path)), new Set([draft, guide]));
 });
 
 test('publication checks ignored collisions and read-only deletions before writing any files', t => {
@@ -216,4 +262,15 @@ test('reclaim only clean private worktrees, never ignored data, junction targets
   assert.equal(git('rev-parse', 'refs/heads/' + task.name), task.head);
   assert.equal(read('important.txt', target), 'keep');
   assert.equal(git('status', '--porcelain'), '');
+});
+
+test('stale returned work tells the operator how to restart on a new prerequisite', t => {
+  const { cwd, git, write } = repo(t);
+  const params = { cwd, space: '0123456789abcdef', standards: [] };
+  const previous = openTask({ ...params, job: 1 });
+  write('notes.md', 'replacement prerequisite');
+  git('commit', '-qam', 'new prerequisite');
+  const requirements = [{ ticket: 2, branch: previous.targetBranch, commitId: git('rev-parse', 'HEAD') }];
+  assert.throws(() => openTask({ ...params, job: 3, previous, requirements }), /撤回旧交付.*保留原分支.*重新分派/);
+  assert.equal(git('-C', previous.path, 'rev-parse', 'HEAD'), previous.head);
 });

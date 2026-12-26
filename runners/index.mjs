@@ -21,7 +21,7 @@ export function register(registry, id, adapter) {
   // must explicitly opt in without claiming to supply an OS sandbox.
   if (adapter.tools !== true || (adapter.sandbox !== true && adapter.nativeTools !== true))
     throw new Error('Managed adapters require ticket tools and a declared execution policy');
-  for (const key of ['resume', 'phases', 'steer', 'interrupt', 'images', 'extraRoots', 'nativeTools', 'sandbox']) {
+  for (const key of ['resume', 'phases', 'steer', 'interrupt', 'images', 'extraRoots', 'nativeTools', 'sandbox', 'chatReadOnly', 'chatNativeWrite']) {
     if (adapter[key] !== undefined && typeof adapter[key] !== 'boolean') throw new Error('Invalid capability ' + key);
   }
   if (adapter.phases && !adapter.resume) throw new Error('Phased work requires resume');
@@ -42,7 +42,7 @@ export function capabilities(id, p) {
 
 export const providers = new Map();
 register(providers, 'codex', {
-  name: 'Codex', chat: true, create: codex, catalog: codexCatalog, link: sessionLink,
+  name: 'Codex', chat: true, chatReadOnly: true, chatNativeWrite: true, create: codex, catalog: codexCatalog, link: sessionLink,
   tools: true, sandbox: true, resume: true, phases: true, steer: true, interrupt: true,
   images: true, extraRoots: true,
 });
@@ -81,7 +81,7 @@ export async function loadProviders(file, modulePath = process.env.QUESTBOARD_AD
 export function autoRegister(registry, agy) {
   if (!agy || registry.has('antigravity')) return false;
   register(registry, 'antigravity', acpAdapter({
-    name: 'Google Antigravity', command: agy, args: ['acp', '--disable-telemetry'], resume: true, limit: 1,
+    name: 'Google Antigravity', command: agy, args: ['acp', '--disable-telemetry'], resume: true,
   }));
   return true;
 }

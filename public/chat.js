@@ -24,6 +24,7 @@ export function closeChat() {
 
 export function syncChat() {
   if (!view) return;
+  view.syncContext?.().catch(report);
   for (const el of root.querySelectorAll('[data-published]')) {
     const turn = view.thread.turns.find(t => t.id === Number(el.dataset.published));
     el.innerHTML = published(turn.tickets, turn.cards);
@@ -68,7 +69,7 @@ export async function openChat(refresh, requested, target) {
 
   const input = composer(ctx, request, async data => {
     const from = session.thread;
-    const sent = await request('send', { ...data, id: from.id, actor: s.user });
+    const sent = await request('send', { ...data, id: from.id, draftVersion: from.draftVersion, actor: s.user });
     if (current() && from === session.thread) await select(sent.id, 0, false);
   }, () => request('stop', { id: session.thread.id, turn: session.thread.running }));
 
@@ -76,7 +77,13 @@ export async function openChat(refresh, requested, target) {
     $('#chat-count').textContent = tr('上下文', 'Context') + ' · ' + (ctx.auto.length + ctx.paths.length);
     $('#chat-root').textContent = ctx.cwd?.split(/[\\/]/).at(-1) || tr('未绑定工程', 'No project folder');
     $('#chat-root').title = ctx.cwd;
-    $('#chat-access').textContent = ctx.cwd ? tr('可编辑工程文件', 'Can edit project files') : tr('独立对话目录', 'Separate chat folder');
+    const access = $('#chat-access');
+    $('#chat-commit').hidden = !ctx.isolated;
+    if (access.dataset.scope === ctx.access) return;
+    access.dataset.scope = ctx.access;
+    access.textContent = ctx.access === 'local' ? tr('独立对话目录', 'Separate chat folder')
+      : ctx.access === 'docs' ? tr('主工程可读，仅 docs/ 可写', 'Read main project · Write only to docs/')
+      : tr('主工程可读写 · 同时仅一个对话直接编辑', 'Main project · One chat can edit directly at a time');
   }
 
   const previews = new Map();
@@ -186,10 +193,17 @@ export async function openChat(refresh, requested, target) {
     };
   }
 
-  async function contextDialog() {
-    Object.assign(ctx, await request('context'));
+  // Ticket updates include the start and end of branch work. Reuse the board refresh.
+  session.syncContext = async () => {
+    const next = await request('context');
     if (!current()) return;
+    Object.assign(ctx, next);
     contextInfo();
+  };
+
+  async function contextDialog() {
+    await session.syncContext();
+    if (!current()) return;
     const preview = async () => {
       const output = $('#chat-docs');
       try {
@@ -199,7 +213,7 @@ export async function openChat(refresh, requested, target) {
       } catch (error) { output.textContent = error.message; }
     };
     dialog(tr('项目上下文', 'Project context'), `<div class="context">${icon('Folder')}${esc(ctx.cwd || ctx.name)}</div>
-      <p>${tr('对话只引用文件路径，Agent 可按需读取和修改工程文件。发送会使用所选平台的模型额度。', 'Chats reference files by path. The agent can read and edit project files. Sending uses the provider’s quota.')}</p>
+      <p>${tr('对话可以用原生工具读取和搜索工程。主工程空闲时，本轮可直接编辑，其他对话仍可讨论和发布需求。有分支任务时，仅可通过看板保存 docs/ 下的文件。修改由制作人手动提交。发送会使用所选平台的模型额度。', 'Chats can read and search with native tools. While one chat edits an idle main project, others can discuss and publish tickets. During branch work, save only in docs/ through the board. The producer commits changes manually. Sending uses the provider’s quota.')}</p>
       <div id="chat-docs"></div>
       <button type="button" id="chat-refresh" class="link">${icon('RefreshCw', 14)}${tr('重新加载', 'Reload')}</button>
       ${ctx.cwd ? `<label>${tr('项目常驻文档', 'Pinned project documents')}<small> · ${tr('每行一个工程相对路径', 'One project-relative path per line')}</small>
@@ -252,7 +266,7 @@ export async function openChat(refresh, requested, target) {
       async save(payload, data) {
         for (const key of ['imageIds', 'after', 'dependsOn']) payload[key] = data.getAll(key).map(Number);
         const cards = batch.cards.with(index, payload);
-        await request('edit', { id: thread.id, turn: batch.id, cards });
+        await request('edit', { id: thread.id, turn: batch.id, draftVersion: thread.draftVersion, cards });
         panel.close();
         await select(thread.id, batch.id, false);
       },
@@ -297,7 +311,7 @@ export async function openChat(refresh, requested, target) {
       case 'publish': {
         btn.disabled = true;
         try {
-          const ids = await request('publish', { id: thread.id, turn: batch.id, actor: s.user });
+          const ids = await request('publish', { id: thread.id, turn: batch.id, draftVersion: thread.draftVersion, actor: s.user });
           toast(tr('已发布 ', 'Published ') + ids.map(ticketNo).join(' · '));
           await refresh(true);
           if (current() && session.thread === thread) await select(thread.id, batch.id, false);

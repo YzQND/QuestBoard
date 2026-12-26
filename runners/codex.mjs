@@ -140,8 +140,8 @@ function sameRoots(actual, expected) {
 }
 
 // Rebuild the entire grant on resume, including when the previous phase held extra roots.
-function access(limited, permissions = {}) {
-  const { network = false, writableRoots = [] } = permissions ?? {};
+function access(limited, permissions = {}, defaultNetwork = false) {
+  const { network = defaultNetwork, writableRoots = [] } = permissions ?? {};
   if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions) ||
       typeof network !== 'boolean' || !Array.isArray(writableRoots) ||
       writableRoots.some((p, i) => typeof p !== 'string' || !isAbsolute(p) || p.includes('\0') ||
@@ -149,7 +149,7 @@ function access(limited, permissions = {}) {
     throw stop('执行阶段的网络或目录授权无效');
   }
   const roots = limited ? [] : [...writableRoots];
-  const config = { 'features.multi_agent': false };
+  const config = {};
   // Start read-only. The native turn policy can add network without filesystem writes.
   if (limited && network) {
     return { network: false, roots, settings: { sandbox: 'read-only', config },
@@ -290,7 +290,7 @@ export async function createDriver({ cwd: root, bin, model, effort, tools = [], 
     if (typeof readOnly !== 'boolean') throw stop('执行阶段的读写权限无效');
     // A phase boundary requires a fresh start/resume response confirming the effective sandbox.
     const limited = lab || readOnly;
-    const grant = access(limited, lab ? undefined : permissions);
+    const grant = lab ? access(true) : access(limited, permissions, !!chat);
     const autoReview = chat && !limited;
     const settings = {
       cwd, model: model || undefined, modelProvider: 'openai',
@@ -298,6 +298,7 @@ export async function createDriver({ cwd: root, bin, model, effort, tools = [], 
       ...grant.settings,
       ...(lab ? { developerInstructions: LAB } : { runtimeWorkspaceRoots: [cwd] }),
     };
+    if (lab) settings.config['features.multi_agent'] = false;
     if (chat?.instructions) settings.developerInstructions = chat.instructions;
     if (effort) settings.config.model_reasoning_effort = effort;
     Object.assign(settings.config, shell);

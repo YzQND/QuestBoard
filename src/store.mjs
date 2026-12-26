@@ -100,9 +100,14 @@ export class Store {
   constructor(dbPath, now = Date.now) {
     this.#now = now;
     this.#db = new DatabaseSync(dbPath, { timeout: 5000 });
+    this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON');
+    // The scheduler and CLI can open the same old database concurrently.
+    // Inspect, alter and backfill the schema under a single writer lock.
+    this.#transaction(() => this.#initialize());
+  }
+
+  #initialize() {
     this.#db.exec(`
-      PRAGMA journal_mode=WAL;
-      PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS projects (
         id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE
       ) STRICT;
@@ -121,7 +126,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES tickets,
         actor TEXT NOT NULL, action TEXT NOT NULL, text TEXT NOT NULL,
-        verification TEXT NOT NULL, createdAt INTEGER NOT NULL
+        verification TEXT NOT NULL, createdAt INTEGER NOT NULL, job INTEGER REFERENCES jobs
       ) STRICT;
       CREATE TABLE IF NOT EXISTS images (
         id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES tickets,
@@ -136,6 +141,19 @@ export class Store {
       this.#db.exec("ALTER TABLE tickets ADD COLUMN provider TEXT NOT NULL DEFAULT ''");
     }
     this.#queue = new Queue(this.#db);
+    // Legacy installations linked reviews by display name and timestamp.
+    // Backfill only unambiguous pairs. Manual submissions keep a NULL job.
+    if (!this.#sql('PRAGMA table_info(events)').all().some(c => c.name === 'job')) {
+      this.#db.exec(`
+        ALTER TABLE events ADD COLUMN job INTEGER REFERENCES jobs;
+        UPDATE events SET job=matched.job FROM (
+          SELECT j.id AS job,min(e.id) AS event FROM jobs j JOIN events e
+            ON e.ticket=j.ticket AND e.action='submit' AND e.createdAt=j.updatedAt
+              AND e.actor='Agent · ' || j.provider || ' #' || j.id
+          WHERE j.status='review' GROUP BY j.id HAVING count(*)=1
+        ) AS matched WHERE events.id=matched.event;
+      `);
+    }
     this.chats = new ChatHistory(this.#db);
   }
 
@@ -163,10 +181,16 @@ export class Store {
 
   #expire(now) {
     const expired = this.#sql(
-      `SELECT id,agent FROM tickets
+      `SELECT id,agent,project FROM tickets
       WHERE status='active' AND leaseUntil<=? AND NOT ${reserved}`,
     ).all(now);
-    for (const { id, agent } of expired) {
+    for (const { id, agent, project } of expired) {
+      // Revoking a token cannot stop an external process writing to a checkout.
+      if (this.#queue.settings(project)?.cwd) {
+        this.#update(id, now, 'token=NULL, leaseUntil=NULL');
+        this.#record(id, now, '系统', 'expire', `${agent} 的接单已超时，请在控制中心确认写入已停止后释放工程`);
+        continue;
+      }
       this.#update(id, now, "status='open', agent='', token=NULL, leaseUntil=NULL");
       this.#record(id, now, '系统', 'expire', `${agent} 的接单已超时，需求已退回队列`);
     }
@@ -254,11 +278,11 @@ export class Store {
     for (const { name, mime, data } of images) insert.run(ticket, event, name, mime, data);
   }
 
-  #record(id, now, actor, action, text = '', images = [], verification = '') {
+  #record(id, now, actor, action, text = '', images = [], verification = '', job = null) {
     const event = this.#sql(
-      `INSERT INTO events(ticket,actor,action,text,verification,createdAt)
-      VALUES(?,?,?,?,?,?)`,
-    ).run(id, actor, action, text, verification, now).lastInsertRowid;
+      `INSERT INTO events(ticket,actor,action,text,verification,createdAt,job)
+      VALUES(?,?,?,?,?,?,?)`,
+    ).run(id, actor, action, text, verification, now, job).lastInsertRowid;
     this.#attach(id, event, images);
   }
 
@@ -339,7 +363,7 @@ export class Store {
         const delivered = !!verification;
         this.#update(job.ticket, now, 'status=?,agent=?,leaseUntil=NULL,token=NULL,result=?,verification=?',
           delivered ? 'review' : 'open', delivered ? row.agent : '', delivered ? text : '', verification);
-        this.#record(job.ticket, now, row.agent, delivered ? 'submit' : 'release', text, images, verification);
+        this.#record(job.ticket, now, row.agent, delivered ? 'submit' : 'release', text, images, verification, delivered ? job.id : null);
       },
       renew: () => {
         this.#sql(`UPDATE tickets SET leaseUntil=?,revision=revision+1 WHERE status='active'
@@ -427,6 +451,17 @@ export class Store {
       }
       const next = this.#sql(sql + ' ORDER BY priority,createdAt,id LIMIT 1').get(...args);
       return next ? this.#claim(next.id, actor, now) : null;
+    });
+  }
+
+  releaseExpired({ ticket, project, revision, actor }) {
+    const id = idOf(ticket);
+    return this.#tickets(now => {
+      const row = this.#detail(id);
+      requireThat(row.project === project && row.revision === revision && row.status === 'active' &&
+        row.leaseUntil === null && !row.dispatchStatus, '接单状态已变化，请刷新后重试', 409);
+      this.#update(id, now, "status='open',agent=''");
+      this.#record(id, now, field(actor, '操作人', 64), 'release', '已确认超时的接单端停止写入');
     });
   }
 

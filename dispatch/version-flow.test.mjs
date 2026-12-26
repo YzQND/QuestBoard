@@ -227,11 +227,23 @@ test('agent slot persists after a failed UE main build, retry builds the same co
   assert.equal(merged.canRetryBuild, true);
   assert.equal(q.git('rev-parse', 'HEAD'), merged.merged);
   follower.waiting();
+  // Simulate a retry whose owner disappeared before reporting a stopped process.
+  const id = q.store.control(s => s.holdWrite(q.project, 'build', merged.job, q.cwd));
+  await assert.rejects(q.call('release-write', { id, confirmed: true }), { status: 409 });
   await q.restart();
   useMainBuilder(q, 0);
   await q.call('start');
   follower.waiting();
   const pending = await q.wait(ticket, 'merged');
+  const held = q.center.snapshot(q.project).uncertainWrites;
+  assert.equal(held[0].id, id);
+  assert.equal(held[0].kind, 'build');
+  assert.equal(q.store.control(s => s.canWriteChat(q.project, q.cwd)), false);
+  await assert.rejects(q.op(pending, 'retry-build'), { status: 409 });
+  await assert.rejects(q.call('work/save', { path: 'notes.md', text: 'old', version: null }), /写入/);
+  await assert.rejects(q.call('release-write', { id }), { status: 400 });
+  await q.call('release-write', { id, confirmed: true });
+  await assert.rejects(q.call('release-write', { id, confirmed: true }), { status: 409 });
   assert.equal(pending.canRetryBuild, true);
   const retry = q.op(pending, 'retry-build');
   follower.waiting();
@@ -312,6 +324,38 @@ async function deliver(q, ticket, file, contents, resumeFrom) {
   q.store.action(ticket, 'accept', { actor });
   return { ...ready, session: turn.id };
 }
+
+test('a failed UE build after an undo blocks work and acceptance without consuming an Agent slot', async t => {
+  const q = await setup(t);
+  addUE(q);
+  useMainBuilder(q, 0);
+  const ticket = q.create('原始代码');
+  const first = await deliver(q, ticket, 'Source/A.cpp', 'updated');
+  await cacheResult(q, first.job);
+  const body = { ticket, mode: 'latest', actor };
+  const { token } = await q.call('work/history-preview', body);
+  const undo = await q.call('work/history-apply', { ...body, token });
+  useMainBuilder(q, 42);
+  await q.approve(await q.wait(undo.ticket, 'ready'));
+  const failed = await q.wait(undo.ticket, 'merged');
+  assert.equal(failed.mainBuild.state, 'failed');
+  assert.ok(failed.canRetryBuild);
+  assert.equal(failed.holdsSlot, false);
+  assert.throws(() => q.store.action(undo.ticket, 'accept', { actor }), /编译/);
+  const follower = q.create('后续变更');
+  assert.throws(() => q.store.action(follower, 'claim', { actor }), /编译/);
+  await q.dispatch(follower);
+  const snap = q.center.snapshot(q.project);
+  assert.equal(snap.active, 0);
+  assert.deepEqual(snap.jobs.find(row => row.ticket === follower).waitingFor, [undo.ticket]);
+  useMainBuilder(q, 0);
+  await q.op(failed, 'retry-build');
+  const turn = await q.wait(follower);
+  assert.equal(turn.grant.workspace.base, failed.merged);
+  assert.equal(q.store.action(undo.ticket, 'accept', { actor }).status, 'done');
+  turn.send(review());
+  await q.wait(follower, 'empty');
+});
 
 async function awaitHistory(q, job, predicate) {
   let row;
@@ -1377,6 +1421,38 @@ for (const code of [0, 42]) {
   });
 }
 
+test('uncommitted producer docs survive branch sync, automatic publication and main build until manual commit', async t => {
+  const q = await setup(t, { automatic: true });
+  addUE(q);
+  useMainBuilder(q, 0);
+  const id = q.create('更新程序'), file = 'Source/A.cpp', draft = 'docs/Design.md';
+  await q.dispatch(id);
+  const initial = await q.wait(id);
+  q.write(file, 'new base');
+  q.git('commit', '-qam', 'another change');
+  const base = q.git('rev-parse', 'HEAD');
+  q.write(draft, 'producer notes');
+  initial.send(claim([file]));
+  const turn = await q.wait(id);
+  assert.equal(q.read(file, turn.cwd), 'new base');
+  assert.equal(existsSync(join(turn.cwd, draft)), false);
+  q.write(file, 'new title', turn.cwd);
+  turn.send(review(file));
+  const merged = await q.wait(id, 'merged');
+  assert.equal(merged.evidence.target, base);
+  assert.equal(merged.mainBuild.state, 'succeeded');
+  assert.equal(q.read(draft), 'producer notes');
+  assert.equal(q.git('ls-files', '--', draft), '');
+  const { head, branch, changes } = await q.call('work/scan', { force: true });
+  assert.equal(head, merged.merged);
+  assert.deepEqual(changes.map(c => c.path), [draft]);
+  const { commit } = await q.call('work/commit', { head, branch, message: '提交讨论稿',
+    files: changes.map(({ path, version }) => ({ path, version })) });
+  assert.equal(q.git('rev-parse', commit + '^'), head);
+  assert.equal(q.git('show', 'HEAD:' + draft), 'producer notes');
+  assert.equal(q.git('status', '--porcelain'), '');
+});
+
 test('UE main build skips a delivery with only a map and documentation', async t => {
   const q = await setup(t, { automatic: true });
   addUE(q);
@@ -1737,6 +1813,115 @@ test('a failed provider connection after sync returns a clean new reservation', 
   assert.equal(existsSync(join(first.cwd, image)), false);
 });
 
+test('prerequisites must belong to the active game, target branch and actual checkout history', async t => {
+  const q = await setup(t);
+  const a = q.create('前置'), b = q.create('后续');
+  const first = await deliver(q, a, 'Source/A.cpp', 'new API');
+  await cacheResult(q, first.job);
+  async function rejected(reason) {
+    await q.dispatch(b, { dependsOn: [a] });
+    const job = q.center.snapshot(q.project).jobs.find(j => j.ticket === b);
+    await q.center.runners.get(job.id)?.done;
+    const result = q.store.control(s => s.job(job.id));
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason, reason);
+    assert.equal(q.turns.has(b), false);
+    assert.equal(q.center.snapshot(q.project).active, 0);
+  }
+  q.git('switch', '-qc', 'other');
+  await rejected(/前置需求.*其他分支/);
+  q.git('branch', '-m', 'main', 'original');
+  q.git('switch', '-qc', 'main', first.plan.target);
+  await rejected(/不包含所有前置交付/);
+  const other = repo(t);
+  await q.call('settings', { ...q.save, cwd: other.cwd });
+  assert.equal(q.center.snapshot(q.project).prerequisites.some(t => t.id === a), false);
+  await assert.rejects(q.dispatch(b, { dependsOn: [a] }), /前置需求/);
+});
+
+test('undo invalidates a pending dependent even after verification, redo reuses its frozen delivery', async t => {
+  const q = await setup(t);
+  const a = q.create('前置'), b = q.create('后续'), file = 'Source/B.cpp';
+  const first = await deliver(q, a, 'Source/A.cpp', 'new API');
+  await cacheResult(q, first.job);
+  async function operation(opts) {
+    const body = { ticket: a, actor, ...opts };
+    const { token } = await q.call('work/history-preview', body);
+    const order = await q.call('work/history-apply', { ...body, token });
+    return q.wait(order.ticket, 'ready');
+  }
+  const undo = await operation({ mode: 'latest' });
+  await q.dispatch(b, { dependsOn: [a], dynamic: false, paths: [file], ue: false });
+  const edit = await q.wait(b);
+  q.write(file, 'requires new API', edit.cwd);
+  edit.send(review(file));
+  await q.op(await q.wait(b, 'ready'), 'load');
+  await q.op(await q.item(b), 'pass');
+  const checked = await q.item(b);
+  await q.op(undo, 'load');
+  await q.op(await q.item(undo.ticket), 'pass');
+  q.store.control((s, tx) => s.versions.edit(s.versions.get(undo.job), 'publishing', {}, tx.now));
+  q.git('merge', '--ff-only', undo.plan.candidate);
+  await q.restart();
+  await q.call('start');
+  // The old prerequisite is still an ancestor, but its change has already been undone.
+  await q.op(await q.item(b), 'retry');
+  assert.match((await q.wait(b, 'blocked')).reason, /前置需求/);
+  // Queue while undo is awaiting its receipt. Once undone the prerequisite
+  // is no longer offered, but this waiter still needs the redo to proceed.
+  const waiting = q.create('等待恢复前置');
+  await q.dispatch(waiting, { dependsOn: [a] });
+  await q.op(await q.item(undo.ticket), 'publish');
+  await Promise.all([...q.center.workshop.inflight]);
+  const blocked = await q.item(b);
+  assert.equal(blocked.state, 'blocked');
+  assert.match(blocked.reason, /前置需求/);
+  assert.equal(blocked.tip, checked.tip);
+  assert.equal(q.read(file), 'base\n');
+  await assert.rejects(q.op(checked, 'publish'));
+  const queued = q.center.snapshot(q.project).jobs.find(j => j.ticket === waiting);
+  assert.deepEqual(queued.waitingFor, [a]);
+  const redo = await operation({ mode: 'redo', job: undo.job });
+  await q.call('jobs/' + queued.id + '/cancel', { controlRevision: queued.controlRevision });
+  await q.approve(redo);
+  const fresh = await q.wait(b, 'ready');
+  assert.equal(fresh.tip, checked.tip);
+  assert.notEqual(fresh.plan.target, checked.plan.target);
+  await q.op(fresh, 'load');
+  await q.op(await q.item(b), 'pass');
+  const publishing = q.op(await q.item(b), 'publish');
+  assert.throws(() => q.store.action(a, 'reopen', { actor, text: 'late' }), /后续需求正在启动或合入/);
+  await publishing;
+  assert.equal(q.read(file), 'requires new API');
+});
+
+test('reopened prerequisite prevents publication even when the validated Git target is unchanged', async t => {
+  const q = await setup(t);
+  const a = q.create('前置'), b = q.create('后续'), file = 'Source/B.cpp';
+  const first = await deliver(q, a, 'Source/A.cpp', 'new API');
+  await cacheResult(q, first.job);
+  await q.dispatch(b, { dependsOn: [a], dynamic: false, paths: [file], ue: false });
+  assert.throws(() => q.store.action(a, 'reopen', { actor, text: 'early' }), /后续需求正在启动或合入/);
+  const edit = await q.wait(b);
+  q.write(file, 'depends on A', edit.cwd);
+  edit.send(review(file));
+  await q.op(await q.wait(b, 'ready'), 'load');
+  await q.op(await q.item(b), 'pass');
+  q.store.action(a, 'reopen', { actor, text: 'fix API' });
+  await assert.rejects(q.dispatch(a, { dependsOn: [b] }), /循环/);
+  await assert.rejects(q.op(await q.item(b), 'publish'), /前置需求/);
+  assert.equal(q.git('rev-parse', 'HEAD'), first.plan.candidate);
+  assert.equal(q.read(file), 'base\n');
+  const held = await q.item(b);
+  assert.equal(held.interrupted, false);
+  await q.op(held, 'withdraw', { confirm: held.tip });
+  assert.equal(q.center.snapshot(q.project).active, 0);
+  const { token } = q.store.action(a, 'claim', { actor });
+  q.store.action(a, 'submit', { actor, token, text: '人工返工' });
+  assert.equal(q.store.control(s => s.versions.satisfied(a)), false);
+  await assert.rejects(q.dispatch(b, { dependsOn: [a] }), /前置需求/);
+});
+
 test('prerequisites survive restart, reject cycles and wait without checkout through merge, not acceptance', async t => {
   const q = await setup(t);
   const a = q.create('前置'), b = q.create('后续'), file = 'Source/A.cpp';
@@ -1807,4 +1992,469 @@ test('resolve-sync reopens only a pre-delivery text conflict in the same session
   assert.equal(q.read(source), 'local and external\n');
   assert.equal(q.read(other), 'prior work\n');
   assert.equal(q.center.snapshot(q.project).active, 0);
+});
+
+test('a failed post-merge status keeps the applied commit and its locks until a clean retry', async t => {
+  const q = await setup(t);
+  const ticket = q.create('合入后发现其他工作文件'), image = 'Art/Logo.png';
+  const files = ['.gitignore', image];
+  await q.dispatch(ticket, { dynamic: false, paths: files, ue: false });
+  const turn = await q.wait(ticket);
+  // This ignored producer file becomes visible only after the fast-forward.
+  q.write('Saved/producer.txt', 'keep');
+  q.write('.gitignore', 'Saved/cache/\n', turn.cwd);
+  q.write(image, 'asset', turn.cwd);
+  turn.send(review(...files));
+  await q.op(await q.wait(ticket, 'ready'), 'load');
+  await q.op(await q.item(ticket), 'pass');
+  const passed = await q.item(ticket);
+  await assert.rejects(q.op(passed, 'publish'), /合入后检查/);
+  assert.equal(q.git('rev-parse', 'HEAD'), passed.plan.candidate);
+  assert.equal(q.read('Saved/producer.txt'), 'keep');
+  const pending = await q.item(ticket);
+  assert.ok(pending.interrupted);
+  assert.deepEqual(retained(q, ticket), [image]);
+  assert.deepEqual(q.store.control(s => s.versions.startBarriers(q.project)), [ticket]);
+  await assert.rejects(q.op(pending, 'withdraw', { confirm: pending.tip }), /已进入目标分支/);
+  await assert.rejects(q.op(pending, 'retry'), /已进入目标分支/);
+  assert.throws(() => q.store.action(ticket, 'reopen', { actor, text: '退回' }), /重试合入/);
+  q.write('.git/info/exclude', '/Saved/producer.txt\n');
+  await q.op(pending, 'publish');
+  assert.equal(q.read('Saved/producer.txt'), 'keep');
+  assert.equal(q.git('rev-parse', 'HEAD'), passed.plan.candidate);
+  assert.deepEqual(retained(q, ticket), []);
+  assert.equal(q.store.get(ticket).events.filter(e => e.action === 'merge').length, 1);
+});
+
+test('reconcile an interrupted merge after the producer advances HEAD and build the latest checkout', async t => {
+  const q = await setup(t);
+  addUE(q);
+  const ticket = q.create('合入后继续提交'), file = 'Source/A.cpp';
+  await q.dispatch(ticket, { dynamic: false, paths: [file], ue: true });
+  const turn = await q.wait(ticket);
+  q.write(file, 'integrated code', turn.cwd);
+  turn.send(review(file));
+  await q.op(await q.wait(ticket, 'ready'), 'load');
+  await q.op(await q.item(ticket), 'pass');
+  const passed = await q.item(ticket);
+  q.store.control((s, tx) => s.versions.edit(s.versions.get(passed.job), 'publishing', {}, tx.now));
+  q.git('merge', '--ff-only', passed.plan.candidate);
+  q.write('notes.md', 'producer');
+  q.git('commit', '-qam', 'later work');
+  const head = q.git('rev-parse', 'HEAD');
+  await q.restart();
+  useMainBuilder(q, 0);
+  await q.call('start');
+  const pending = await q.item(ticket);
+  await assert.rejects(q.op(pending, 'withdraw', { confirm: pending.tip }), /已进入目标分支/);
+  await q.op(pending, 'publish');
+  const row = await q.wait(ticket, 'merged');
+  assert.equal(row.merged, passed.plan.candidate);
+  assert.equal(row.mainBuild.commit, head);
+  assert.equal(row.mainBuild.state, 'succeeded');
+  assert.equal(JSON.parse(q.read('Saved/main-build.jsonl')).candidate, head);
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+  assert.equal(q.read('notes.md'), 'producer');
+  assert.deepEqual(q.store.control(s => s.versions.startBarriers(q.project)), []);
+  assert.equal(q.store.get(ticket).events.filter(e => e.action === 'merge').length, 1);
+  q.store.action(ticket, 'accept', { actor });
+  const preview = await q.call('work/history-preview', { ticket, mode: 'latest', actor });
+  assert.deepEqual(preview.files, [file]);
+});
+
+test('resume reconciles only the single host-frozen child after a lost SQLite receipt', async t => {
+  const { q, id, turn } = await editModel(t);
+  const board = q.center.workshop;
+  const finish = board.finish.bind(board);
+  board.finish = async (...args) => {
+    await finish(...args);
+    throw Object.assign(new Error('模拟失去回执'), { safe: true });
+  };
+  turn.send(review(...model));
+  const held = await expectHeld(q, id, /模拟失去回执/);
+  const head = q.git('-C', turn.cwd, 'rev-parse', 'HEAD');
+  assert.notEqual(head, (await q.item(id)).task.head);
+  await q.restart();
+  await q.call('start');
+  await q.call('jobs/' + held.id + '/resume');
+  const resumed = await q.wait(id);
+  assert.equal(resumed.grant.workspace.base, head);
+  assert.deepEqual(resumed.grant.git.pending, []);
+  assert.deepEqual(retained(q, id), model);
+  resumed.send(review());
+  const ready = await q.wait(id, 'ready');
+  assert.equal(ready.tip, head);
+  assert.deepEqual(ready.files, model);
+  await q.approve(ready);
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+  assert.deepEqual(retained(q, id), []);
+});
+
+test('resume refuses a clean external task commit even with the same submission title', async t => {
+  const q = await setup(t);
+  const id = q.create('外部提交'), file = 'notes.md';
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  turn.send({ status: 'blocked', result: '人工检查', verification: '保留' });
+  const held = await expectHeld(q, id, /人工检查/);
+  q.write(file, 'foreign', turn.cwd);
+  q.git('-C', turn.cwd, 'commit', '-qam', 'QuestBoard #' + id + ' 外部提交');
+  await q.call('jobs/' + held.id + '/resume');
+  await expectHeld(q, id, /外部修改/);
+  assert.equal((await q.item(id)).task.head, turn.grant.workspace.base);
+  assert.equal(q.read(file, turn.cwd), 'foreign');
+});
+
+test('a normal ready version detects an external merge before auto-retarget and builds its real delta once', async t => {
+  const q = await setup(t);
+  addUE(q);
+  useMainBuilder(q, 0);
+  const ticket = q.create('手动合入任务分支'), file = 'Source/A.cpp';
+  await q.dispatch(ticket, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(ticket);
+  q.write(file, 'manual integration', turn.cwd);
+  turn.send(review(file));
+  const ready = await q.wait(ticket, 'ready');
+  q.git('merge', '--no-ff', '-m', 'merge outside board', ready.tip);
+  const merged = q.git('rev-parse', 'HEAD');
+  q.validators.clear();
+  q.center.pump();
+  const blocked = await q.wait(ticket, 'blocked');
+  assert.equal(blocked.plan.target, ready.plan.target);
+  assert.match(blocked.reason, /外部合入/);
+  assert.equal(q.git('rev-parse', 'HEAD'), merged);
+  await q.op(blocked, 'retry');
+  const verified = await q.wait(ticket, 'ready');
+  assert.equal(verified.plan.externalHead, merged);
+  assert.deepEqual(verified.plan.delta, [file]);
+  assert.ok(verified.manualOnly);
+  await q.approve(verified);
+  const done = await q.wait(ticket, 'merged');
+  assert.equal(done.merged, merged);
+  assert.equal(done.mainBuild.state, 'succeeded');
+  assert.equal(JSON.parse(q.read('Saved/main-build.jsonl')).candidate, merged);
+  assert.equal(q.git('rev-parse', 'HEAD'), merged);
+  q.store.action(ticket, 'accept', { actor });
+  assert.deepEqual((await q.call('work/history-preview', { ticket, mode: 'latest', actor })).files, [file]);
+});
+
+test('normal passed delivery retains evidence of an external merge that discarded its changes', async t => {
+  const q = await setup(t);
+  const ticket = q.create('外部合入时丢弃任务内容'), file = 'Source/B.cpp';
+  await q.dispatch(ticket, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(ticket);
+  q.write(file, 'do not lose', turn.cwd);
+  turn.send(review(file));
+  await q.op(await q.wait(ticket, 'ready'), 'load');
+  await q.op(await q.item(ticket), 'pass');
+  const passed = await q.item(ticket);
+  q.git('merge', '--no-ff', '-s', 'ours', '-m', 'keep main only', passed.tip);
+  const head = q.git('rev-parse', 'HEAD');
+  await assert.rejects(q.op(passed, 'retry'), /不一致/);
+  await assert.rejects(q.op(passed, 'withdraw', { confirm: passed.tip }), /已进入目标分支/);
+  await q.op(passed, 'withdraw', { confirm: passed.tip, confirmHead: head });
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+  assert.equal(q.store.get(ticket).status, 'open');
+  assert.equal(q.read(file), 'base\n');
+});
+
+test('history warns about concurrent identical changes and direct dependencies without expanding the undo', async t => {
+  const q = await setup(t);
+  const file = 'notes.md', source = 'Source/B.cpp', other = 'Source/A.cpp';
+  const [a, b, same, code, qa] = ['开关', '同一开关', '完全重叠', '代码依赖', '只读检查'].map(q.create);
+  const edit = async (ticket, paths, dependsOn) => {
+    await q.dispatch(ticket, { dynamic: false, paths, ue: false, dependsOn });
+    return q.wait(ticket);
+  };
+  const first = await edit(a, [file]);
+  const second = await edit(b, [file, source]);
+  const duplicate = await edit(same, [file]);
+  for (const turn of [first, second, duplicate]) q.write(file, 'enabled', turn.cwd);
+  q.write(source, 'new feature', second.cwd);
+  const approve = async (ticket, turn, ...paths) => {
+    turn.send(review(...paths));
+    const v = await q.wait(ticket, 'ready');
+    await q.approve(v);
+    q.store.action(ticket, 'accept', { actor });
+    return v.plan.delta;
+  };
+  await approve(a, first, file);
+  assert.deepEqual(await approve(b, second, file, source), [source]);
+  assert.deepEqual(await approve(same, duplicate, file), []);
+  const codeTurn = await edit(code, [other], [a]);
+  q.write(other, 'requires feature', codeTurn.cwd);
+  await approve(code, codeTurn, other);
+  await q.dispatch(qa, { dependsOn: [a] });
+  (await q.wait(qa)).send(review());
+  await q.wait(qa, 'empty');
+  const records = (await q.call('work/history')).items;
+  const empty = records.find(v => v.ticket === same);
+  assert.ok(empty.noChanges && !empty.canUndo);
+  await assert.rejects(q.call('work/history-preview', { ticket: same, mode: 'job', job: empty.job }), /没有已验收/);
+  const result = await q.call('work/history-preview', { ticket: a, mode: 'latest', actor });
+  assert.deepEqual(result.files, [file]);
+  const related = new Map(result.related.map(row => [row.ticket, row]));
+  for (const ticket of [b, same]) assert.deepEqual(related.get(ticket).files, [file]);
+  for (const ticket of [code, qa]) {
+    assert.equal(related.get(ticket).dependency, true);
+    assert.deepEqual(related.get(ticket).files, []);
+  }
+});
+
+test('an external no-ff merge requires fresh verification and history reverses only the first-parent interval', async t => {
+  const q = await setup(t);
+  const id = q.create('外部合入'), file = 'Art/Splash.png';
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'splash', turn.cwd);
+  turn.send(review(file));
+  await q.op(await q.wait(id, 'ready'), 'load');
+  await q.op(await q.item(id), 'pass');
+  const passed = await q.item(id);
+  q.store.control((s, tx) => s.versions.edit(s.versions.get(passed.job), 'publishing', {}, tx.now));
+  q.write('notes.md', 'producer before');
+  q.git('commit', '-qam', 'advance first');
+  const target = q.git('rev-parse', 'HEAD');
+  q.git('merge', '--no-ff', '-m', 'manual merge', passed.tip);
+  const merged = q.git('rev-parse', 'HEAD');
+  q.write('notes.md', 'producer after');
+  q.git('commit', '-qam', 'advance later');
+  const head = q.git('rev-parse', 'HEAD');
+  await q.restart();
+  await q.call('start');
+  await assert.rejects(q.op(await q.item(id), 'publish'), /重新组合/);
+  const interrupted = await q.item(id);
+  await assert.rejects(q.op(interrupted, 'withdraw', { confirm: interrupted.tip }), /已进入目标分支/);
+  await q.op(interrupted, 'retry');
+  const candidate = await q.wait(id, 'ready');
+  assert.equal(candidate.plan.target, target);
+  assert.equal(candidate.plan.candidate, merged);
+  assert.equal(candidate.plan.externalHead, head);
+  assert.equal(candidate.evidence, null);
+  assert.ok(candidate.manualOnly);
+  assert.deepEqual(q.store.control(s => s.versions.startBarriers(q.project)), [id]);
+  await q.approve(candidate);
+  assert.equal((await q.wait(id, 'merged')).merged, merged);
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+  assert.deepEqual(q.store.control(s => s.versions.startBarriers(q.project)), []);
+  q.store.action(id, 'accept', { actor });
+  const preview = await q.call('work/history-preview', { ticket: id, mode: 'latest', actor });
+  assert.deepEqual(preview.files, [file]);
+});
+
+test('a no-change delivery cannot certify a newer prerequisite absent from its worktree', async t => {
+  const q = await setup(t);
+  const a = q.create('上游检查'), b = q.create('下游验证');
+  async function check() {
+    await q.dispatch(a);
+    const turn = await q.wait(a);
+    const job = q.center.snapshot(q.project).jobs.find(j => j.ticket === a && j.status === 'running');
+    const { done } = q.center.runners.get(job.id);
+    turn.send(review());
+    await done;
+    assert.equal(q.store.control(s => s.versions.get(job.id).state), 'empty');
+  }
+  await check();
+  await q.dispatch(b, { dependsOn: [a] });
+  const prior = await q.wait(b);
+  q.store.action(a, 'reopen', { actor, text: '对新版本复查' });
+  q.write('notes.md', 'new revision');
+  q.git('commit', '-qam', 'producer update');
+  await check();
+  assert.notEqual(prior.grant.workspace.base, q.git('rev-parse', 'HEAD'));
+  prior.send(review());
+  await expectHeld(q, b, /不包含所有前置交付/);
+  assert.equal(q.store.get(b).status, 'active');
+  assert.equal(q.store.control(s => s.versions.satisfied(b)), false);
+});
+
+test('an external merge that fails new verification can be declined without rolling back the target', async t => {
+  const q = await setup(t);
+  const id = q.create('外部合入复验失败'), file = 'Source/A.cpp';
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'change', turn.cwd);
+  turn.send(review(file));
+  await q.op(await q.wait(id, 'ready'), 'load');
+  await q.op(await q.item(id), 'pass');
+  const passed = await q.item(id);
+  q.git('merge', '--no-ff', '-m', 'manual merge', passed.tip);
+  const head = q.git('rev-parse', 'HEAD');
+  q.store.control((s, tx) => s.versions.edit(s.versions.get(passed.job), 'passed', { interrupted: true }, tx.now));
+  await q.op(await q.item(id), 'retry');
+  await q.op(await q.item(id), 'load');
+  await q.op(await q.item(id), 'fail', { note: '复验未通过' });
+  const blocked = await q.item(id);
+  assert.equal(blocked.state, 'blocked');
+  await assert.rejects(q.op(blocked, 'withdraw', { confirm: blocked.tip }), { status: 409 });
+  await q.op(blocked, 'withdraw', { confirm: blocked.tip, confirmHead: head });
+  assert.equal(q.store.get(id).status, 'open');
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+  assert.deepEqual(q.store.control(s => s.versions.startBarriers(q.project)), []);
+});
+
+test('a mismatched external merge can only be withdrawn against the explicitly confirmed main head', async t => {
+  const q = await setup(t);
+  const id = q.create('外部丢弃改动'), file = 'Art/Splash.png';
+  await q.dispatch(id, { dynamic: false, paths: [file], ue: false });
+  const turn = await q.wait(id);
+  q.write(file, 'splash', turn.cwd);
+  turn.send(review(file));
+  await q.op(await q.wait(id, 'ready'), 'load');
+  await q.op(await q.item(id), 'pass');
+  const passed = await q.item(id);
+  q.store.control((s, tx) => s.versions.edit(s.versions.get(passed.job), 'publishing', {}, tx.now));
+  q.git('merge', '--no-ff', '-s', 'ours', '-m', 'ignore incoming tree', passed.tip);
+  const head = q.git('rev-parse', 'HEAD');
+  await q.restart();
+  await q.call('start');
+  const item = await q.wait(id, 'passed');
+  await assert.rejects(q.op(item, 'retry'), /不一致/);
+  await assert.rejects(q.op(item, 'withdraw', { confirm: item.tip }), /已进入目标分支/);
+  await assert.rejects(q.op(item, 'withdraw', { confirm: item.tip, confirmHead: passed.plan.target }), /刷新/);
+  assert.deepEqual(retained(q, id), [file]);
+  await q.op(item, 'withdraw', { confirm: item.tip, confirmHead: head });
+  assert.equal(q.store.get(id).status, 'open');
+  assert.equal(q.store.get(id).events.some(e => e.action === 'merge'), false);
+  assert.deepEqual(retained(q, id), []);
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+  assert.ok(!existsSync(join(q.cwd, file)));
+});
+
+test('a reopened input can run at capacity, respects retained assets and wakes frozen work without moving HEAD', async t => {
+  const q = await setup(t);
+  await q.call('limits', { limit: 1, ueLimit: 1 });
+  const a = q.create('前置'), b = q.create('交付'), file = 'Art/Splash.png';
+  const original = await deliver(q, a, 'Source/A.cpp', 'API');
+  await cacheResult(q, original.job);
+  const scope = { dynamic: false, paths: [file], ue: false };
+  await q.dispatch(b, { ...scope, dependsOn: [a] });
+  const edit = await q.wait(b);
+  q.store.action(a, 'reopen', { actor, text: '重新检查' });
+  q.write(file, 'splash', edit.cwd);
+  edit.send(review(file));
+  const blocked = await q.wait(b, 'blocked');
+  assert.match(blocked.reason, /前置需求/);
+  const unrelated = q.create('普通任务');
+  await q.dispatch(unrelated);
+  await q.dispatch(a, scope);
+  const queued = ticket => q.center.snapshot(q.project).jobs.find(j => j.ticket === ticket && j.status === 'queued');
+  assert.match(queued(a).reason, /资产循环等待.*Splash.png/);
+  assert.deepEqual(retained(q, b), [file]);
+  await q.call('jobs/' + queued(a).id + '/cancel');
+  await q.dispatch(a);
+  const reviewTurn = await q.wait(a);
+  assert.equal(q.center.snapshot(q.project).physical, 1);
+  assert.match(queued(unrelated).reason, /名额已满/);
+  reviewTurn.send(review());
+  await q.wait(a, 'empty');
+  q.center.pump();
+  const restored = await q.wait(b, 'ready');
+  assert.equal(restored.tip, blocked.tip);
+  assert.equal(restored.plan.target, original.plan.candidate);
+  assert.equal(q.git('rev-parse', 'HEAD'), original.plan.candidate);
+  assert.ok(queued(unrelated));
+  await q.approve(restored);
+  assert.deepEqual(retained(q, b), []);
+  (await q.wait(unrelated)).send(review());
+  await q.wait(unrelated, 'empty');
+});
+
+test('no-change diagnosis can finish on a failed build while acceptance and dependants still wait for retry', async t => {
+  const q = await setup(t, { automatic: true });
+  addUE(q);
+  useMainBuilder(q, 42);
+  const a = q.create('编译错误'), b = q.create('下游'), file = 'Source/A.cpp';
+  const input = q.create('原始前置检查');
+  await q.dispatch(input);
+  (await q.wait(input)).send(review());
+  const base = await q.wait(input, 'empty');
+  await q.dispatch(a, { dynamic: false, paths: [file], ue: false, dependsOn: [input] });
+  const edit = await q.wait(a);
+  q.write(file, 'changed', edit.cwd);
+  edit.send(review(file));
+  const failed = await q.wait(a, 'merged');
+  assert.equal(failed.mainBuild.state, 'failed');
+  q.store.action(a, 'reopen', { actor, text: '排查环境问题' });
+  await q.dispatch(a, { resumeFrom: failed.job });
+  (await q.wait(a)).send(review());
+  const report = await q.wait(a, 'empty');
+  const diagnostic = q.store.control(s => s.versions.get(report.job));
+  assert.deepEqual(diagnostic.dependsOn, [input]);
+  assert.deepEqual(diagnostic.verified.map(r => r.commitId), [base.task.head, failed.merged]);
+  assert.throws(() => q.store.action(a, 'accept', { actor }), /编译/);
+  await q.dispatch(b, { dependsOn: [a] });
+  assert.deepEqual(q.center.snapshot(q.project).jobs.find(j => j.ticket === b).waitingFor, [a]);
+  useMainBuilder(q, 0);
+  await q.op(await q.wait(a, 'merged'), 'retry-build');
+  q.store.action(a, 'accept', { actor });
+  const next = await q.wait(b);
+  assert.equal(next.grant.workspace.base, failed.merged);
+  next.send(review());
+  await q.wait(b, 'empty');
+});
+
+test('a simultaneous automatic batch plans each delivery once against the preceding merge', async t => {
+  const q = await setup(t, { automatic: true });
+  const files = ['Source/A.cpp', 'Source/B.cpp', 'notes.md'];
+  const batch = [];
+  for (const file of files) {
+    const ticket = q.create(file);
+    await q.dispatch(ticket, { dynamic: false, paths: [file], ue: false });
+    batch.push({ ticket, file, turn: await q.wait(ticket) });
+  }
+  await q.call('pause');
+  for (const { turn, file } of batch) {
+    q.write(file, 'edit ' + file, turn.cwd);
+    turn.send(review(file));
+  }
+  await Promise.all(batch.map(({ ticket }) => q.wait(ticket, 'waiting')));
+  const workshop = q.center.workshop;
+  const prepare = workshop.prepare.bind(workshop);
+  const plans = [];
+  workshop.prepare = v => { plans.push(v.ticket); return prepare(v); };
+  let head = q.git('rev-parse', 'HEAD');
+  await q.call('start');
+  await Promise.all(batch.map(({ ticket }) => q.wait(ticket, 'merged')));
+  assert.equal(plans.length, 3);
+  for (const ticket of plans) {
+    const v = await q.wait(ticket, 'merged');
+    assert.equal(v.evidence.target, head);
+    head = v.merged;
+  }
+  assert.equal(q.git('rev-parse', 'HEAD'), head);
+});
+
+test('coordination sees the actual peer when a conflicting delivery arrives during its main build', async t => {
+  const q = await setup(t);
+  addUE(q);
+  const a = q.create('主线功能'), b = q.create('并发功能'), file = 'Source/A.cpp';
+  const scope = { dynamic: false, paths: [file], ue: false };
+  await q.dispatch(a, scope);
+  const left = await q.wait(a);
+  await q.dispatch(b, scope);
+  const right = await q.wait(b);
+  q.write(file, 'left', left.cwd);
+  q.write(file, 'right', right.cwd);
+  left.send(review(file));
+  const ready = await q.wait(a, 'ready');
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  q.center.workshop.runBuild = async () => { started.resolve(); await release.promise; };
+  const publication = q.approve(ready);
+  try {
+    await Promise.race([started.promise, publication]);
+    assert.equal((await q.item(a)).state, 'publishing');
+    assert.equal(q.git('rev-parse', 'HEAD'), ready.plan.candidate);
+    right.send(review(file));
+    await q.wait(b, 'waiting');
+    q.center.pump();
+    assert.equal((await q.item(b)).state, 'waiting');
+  } finally {
+    release.resolve();
+    await publication;
+  }
+  const fixing = await q.wait(b, 'fixing');
+  const v = q.store.control(s => s.versions.get(fixing.job));
+  assert.ok(v.sources.some(row => row.ticket === a && row.commit === ready.plan.candidate));
+  assert.deepEqual(v.related, [a]);
 });

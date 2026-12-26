@@ -60,24 +60,24 @@ async function agent(scenario) {
   assert.equal(hello.method, 'initialize');
   assert.equal(hello.params.protocolVersion, 1);
   assert.deepEqual(hello.params.clientCapabilities, {});
-  const chat = scenario === 'chat' || scenario === 'pure';
+  const chat = ['chat', 'pure', 'chat-load', 'unbound', 'chat-main', 'chat-denied'].includes(scenario);
   const directories = scenario.startsWith('roots-') || chat;
   const capabilities = { loadSession: scenario !== 'no-load' };
   if (directories) capabilities.sessionCapabilities = { additionalDirectories: {} };
   reply(hello, { protocolVersion: scenario === 'v2' ? 2 : 1, agentCapabilities: capabilities });
   if (['v2', 'no-load'].includes(scenario)) return;
   const start = await receive();
-  const load = (['offline', 'recover'].includes(scenario) && start.method === 'session/load') || ['load', 'mismatch', 'roots-load', 'roots-cleared'].includes(scenario);
+  const load = (['offline', 'recover'].includes(scenario) && start.method === 'session/load') || ['load', 'mismatch', 'roots-load', 'roots-cleared', 'chat-load'].includes(scenario);
   assert.equal(start.method, load ? 'session/load' : 'session/new');
   assert.equal(start.params.sessionId, load ? id : undefined);
   assert.equal(start.params.cwd, process.cwd());
   const attachments = join(process.cwd(), 'uploads');
   if (scenario === 'chat') assert.deepEqual(start.params.additionalDirectories, [attachments]);
-  if (scenario === 'pure') assert.deepEqual(start.params.additionalDirectories, []);
+  if (chat && scenario !== 'chat') assert.deepEqual(start.params.additionalDirectories, []);
   const chatPrompt = [
     { type: 'text', text: 'design' },
     { type: 'image', mimeType: 'image/png', data: 'AQ==' },
-    { type: 'resource_link', uri: pathToFileURL(join(scenario === 'chat' ? attachments : process.cwd(), refName)).href, name: refName },
+    ...(scenario === 'chat' ? [{ type: 'resource_link', uri: pathToFileURL(join(attachments, refName)).href, name: refName }] : []),
   ];
   assert.equal(start.params.mcpServers.length, 1);
   if (directories) assert.ok(Array.isArray(start.params.additionalDirectories));
@@ -124,7 +124,7 @@ async function agent(scenario) {
   try {
     const init = await mcp(1, 'initialize', { protocolVersion: '2025-11-25' });
     write(child.stdin, { method: 'notifications/initialized' });
-    if (chat) assert.equal(init.instructions, scenario === 'pure' ? '' : 'Design only');
+    if (chat) assert.equal(init.instructions, scenario === 'chat' ? 'Design only' : '');
     else assert.equal((await ticket(2)).isError, true);
     assert.deepEqual(await ask(edit), no);
     assert.deepEqual(await ask(readTicket), no);
@@ -133,10 +133,15 @@ async function agent(scenario) {
     if (directories) session.additionalDirectories = start.params.additionalDirectories;
     reply(start, session);
     if (chat) {
-      const mode = await receive();
-      assert.equal(mode.method, 'session/set_mode');
-      assert.equal(mode.params.modeId, 'auto');
-      reply(mode, {});
+      const protectedMain = scenario !== 'unbound' && scenario !== 'chat-main';
+      assert.equal(process.argv.includes('--sandbox'), protectedMain);
+      assert.ok(!process.argv.includes('--include-default-customizations=false'));
+      if (protectedMain) {
+        const mode = await receive();
+        assert.equal(mode.method, 'session/set_mode');
+        assert.equal(mode.params.modeId, 'default');
+        reply(mode, {});
+      }
       if (scenario === 'chat') {
         const model = await receive();
         assert.equal(model.method, 'session/set_model');
@@ -145,10 +150,29 @@ async function agent(scenario) {
       }
       const request = await receive();
       assert.deepEqual(request.params.prompt, chatPrompt);
-      assert.deepEqual(await ask(edit), no);
-      assert.deepEqual(await ask({ kind: 'execute' }), no);
+      if (scenario === 'chat-denied') {
+        assert.deepEqual(await ask(edit), no);
+        return reply(request, { stopReason: 'end_turn' });
+      }
+      // Reproduce both failed native reads and the subsequent PowerShell
+      // search. Their locations may be outside a protected chat's scratch.
+      for (const file of ['Air.hlsl', 'style_bible.json', 'QuestBoardForProducer.md']) {
+        const target = join(tmpdir(), 'project', file);
+        assert.deepEqual(await ask({ name: 'read_file', kind: 'read', locations: [{ path: target }],
+          rawInput: { AbsolutePath: target } }), yes);
+      }
+      assert.deepEqual(await ask({ name: 'run_command', kind: 'execute',
+        rawInput: { CommandLine: 'Select-String -Path output.txt -Pattern sky' } }), yes);
+      assert.deepEqual(await ask({ kind: 'fetch' }), scenario === 'pure' ? no : yes);
+      assert.deepEqual(await ask({ kind: 'future_tool' }), yes);
+      assert.deepEqual(await ask(edit), protectedMain ? no : yes);
+      assert.deepEqual(await ask({ kind: 'edit', locations: [{ path: tmpdir() }] }), no);
       assert.deepEqual(await ask(readTicket), no);
       assert.deepEqual(await ask(invoke('list_tickets')), yes);
+      assert.deepEqual(await ask(invoke('write_project_file', 'other')), yes);
+      assert.deepEqual(await ask(invoke('write_project_file')), yes);
+      const saved = await mcp(5, 'tools/call', { name: 'write_project_file', arguments: { path: 'docs/test.md' } });
+      assert.equal(saved.content[0].text, 'docs/test.md');
       const list = await mcp(6, 'tools/call', { name: 'list_tickets', arguments: {} });
       assert.equal(list.content[0].text, 'tickets');
       chunk('visible');
@@ -175,16 +199,16 @@ async function agent(scenario) {
     assert.deepEqual(await ask(edit), no); // ticket has not been read yet
     if (scenario === 'new' || scenario === 'load') {
       assert.deepEqual(await ask(readGuide), no); // this fixture exposes only questboard_read
-      assert.deepEqual(await ask(invoke('questboard_read', 'other')), no);
+      assert.deepEqual(await ask(invoke('questboard_read', 'other')), yes);
       assert.deepEqual(await ask(readTicket, { sessionId: 'different' }), no);
       assert.deepEqual(await ask(readTicket, { options: [options[0]] }), no);
-      assert.deepEqual(await ask(readTicket, { options: [...options, { ...options[1], optionId: 'second' }] }), no);
-      for (const changes of [
-        { toolCallId: '' }, { status: 'completed' }, { kind: 'switch_mode' }, { locations: [{ path }] },
-        { name: 'shell' }, { rawInput: undefined }, { name: 'shell', rawInput: { command: 'test' } },
-      ]) assert.deepEqual(await ask({ ...readTicket, ...changes }), no);
+      assert.deepEqual(await ask(readTicket, { options: [...options, { ...options[1], optionId: 'second' }] }), yes);
+      for (const changes of [{ toolCallId: '' }, { status: 'completed' }])
+        assert.deepEqual(await ask({ ...readTicket, ...changes }), no);
       assert.deepEqual(await ask(readTicket), yes);
-      assert.deepEqual(await ask({ kind: 'execute' }), no); // approval alone cannot mark a ticket as read
+      assert.deepEqual(await ask({ kind: 'read', locations: [{ path: tmpdir() }] }), yes);
+      assert.deepEqual(await ask({ kind: 'execute' }), yes);
+      assert.deepEqual(await ask(edit), no); // approval alone cannot mark a ticket as read
     }
     if (scenario === 'center') {
       assert.deepEqual(await ask(invoke('questboard_image')), no);
@@ -217,7 +241,7 @@ async function agent(scenario) {
       assert.deepEqual(await ask({ kind: 'fetch' }), yes);
       const extra = join(grant.writableRoots[0], 'output.txt');
       assert.deepEqual(await ask({ kind: 'edit', locations: [{ path: extra }] }), yes);
-      assert.deepEqual(await ask({ kind: 'read', locations: [{ path: extra + '/../../escape' }] }), no);
+      assert.deepEqual(await ask({ kind: 'edit', locations: [{ path: extra + '/../../escape' }] }), no);
       return reply(prompt, { stopReason: 'end_turn' });
     }
     assert.equal((await ticket(3)).content[0].text, record.text);
@@ -232,8 +256,9 @@ async function agent(scenario) {
     assert.deepEqual(await ask(edit, { sessionId: 'different' }), no);
     assert.deepEqual(await ask(edit, { options: [options[0]] }), no);
     assert.deepEqual(await ask(edit, { options: [{ ...options[0], optionId: 'once' }, options[1]] }), no);
-    for (const kind of ['fetch', 'switch_mode', 'unknown', 'other', undefined]) {
-      assert.deepEqual(await ask({ kind }), no);
+    assert.deepEqual(await ask({ kind: 'fetch' }), no);
+    for (const kind of ['switch_mode', 'unknown', 'other', undefined]) {
+      assert.deepEqual(await ask({ kind }), yes);
     }
     for (const outside of [tmpdir(), process.cwd() + '-other', '../escape', null]) {
       assert.deepEqual(await ask({ kind: 'move', locations: [{ path }, { path: outside }] }), no);
@@ -247,8 +272,8 @@ async function agent(scenario) {
     announce('denied', 'edit', tmpdir());
     assert.deepEqual(await ask({ toolCallId: 'denied' }), no);
     assert.deepEqual(await ask({ toolCallId: 'denied', locations: [] }), no);
-    announce('changed', 'switch_mode', path);
-    assert.deepEqual(await ask({ toolCallId: 'changed', kind: 'edit' }), no);
+    announce('changed', 'edit', tmpdir());
+    assert.deepEqual(await ask({ toolCallId: 'changed', kind: 'other' }), no);
     if (!load) {
       chunk('planning');
       chunk('tool', id, 'tool_call');
@@ -295,22 +320,34 @@ else {
   test('Antigravity advertises native file references', () => {
     const adapter = acpAdapter({ command: join(tmpdir(), 'agy.exe') });
     assert.equal(adapter.chat.resourceLinks, true);
+    assert.equal(adapter.chat.isolated, true);
+    assert.equal(adapter.chatReadOnly, true);
+    assert.equal(adapter.chatNativeWrite, true);
   });
 
-  for (const scenario of ['chat', 'pure']) {
-    test('Antigravity ' + scenario + ' uses auto, native images and scoped file references', async t => {
+  for (const scenario of ['chat', 'pure', 'chat-load', 'unbound', 'chat-main', 'chat-denied']) {
+    test('Antigravity ' + scenario + ' uses native tools and scopes project edits to this turn', async t => {
       const cwd = await mkdtemp(join(tmpdir(), 'questboard-acp-chat-'));
       const chat = scenario === 'chat' ? { instructions: 'Design only', attachments: join(cwd, 'uploads') } : {};
       const tools = [{
         name: 'list_tickets', description: 'List tickets', inputSchema: { type: 'object' }, call: () => ({ text: 'tickets' }),
+      }, {
+        name: 'write_project_file', description: 'Save', inputSchema: { type: 'object' }, call: ({ path }) => ({ text: path }),
       }];
       const driver = acpDriver({ command: process.execPath, args: fixture(scenario), chat,
         model: scenario === 'chat' ? 'sample-model' : undefined }, cwd, tools, true);
       t.after(async () => { await driver.close(); await removeEmptyDir(cwd); });
-      const session = await driver.open({ cwd, readOnly: false });
+      const options = { cwd, readOnly: !['unbound', 'chat-main'].includes(scenario),
+        ...(scenario === 'pure' && { permissions: { network: false } }) };
+      await assert.rejects(driver.open({ ...options, permissions: { writableRoots: [tmpdir()] } }), /授权/);
+      const session = scenario === 'chat-load' ? await driver.resume({ ...options, id }) : await driver.open(options);
       const events = [];
+      if (scenario === 'chat-denied') {
+        assert.match((await session.run('design', () => {}, ['data:image/png;base64,AQ=='])).notice, /工具申请未获授权/);
+        return;
+      }
       const reply = await session.run('design', (kind, value) => events.push([kind, value]),
-        ['data:image/png;base64,AQ=='], [join(chat.attachments ?? cwd, refName)]);
+        ['data:image/png;base64,AQ=='], chat.attachments ? [join(chat.attachments, refName)] : []);
       assert.equal(reply.answer, 'visible');
       assert.deepEqual(events.slice(1), [['delta', 'visible']]);
     });

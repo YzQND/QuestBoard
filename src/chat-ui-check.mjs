@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import { Center } from '../dispatch/center.mjs';
+import { repo } from '../dispatch/fixture.mjs';
 import { autoRegister, providers } from '../runners/index.mjs';
 import { findCli } from '../runners/detect.mjs';
 import { Store } from './store.mjs';
@@ -24,17 +25,18 @@ store.control(q => q.save(project, settings));
 writeFileSync(join(cwd, 'AGENTS.md'), '游戏代号是「霜铃」。所有设计都要兼容手柄。');
 writeFileSync(join(cwd, 'Design.md'), '目前训练场的弹反窗口是 180 毫秒。成功时播放音效，不能改变伤害判定。');
 const fixture = {
-  name: 'Codex', chat: true, resume: true, phases: true, tools: true, sandbox: true, interrupt: true,
+  name: 'Codex', chat: true, chatReadOnly: true, chatNativeWrite: true, resume: true, phases: true, tools: true, sandbox: true, interrupt: true,
   catalog: () => ({ models: [{ id: 'test', name: 'Test model', efforts: [{ id: 'low' }] }], defaultModel: 'test' }),
   async create({ tools, chat }) {
     function session({ id, readOnly }) {
-      assert.equal(readOnly, false);
+      assert.ok(tools.some(tool => tool.name === 'write_project_file'));
       const stop = Promise.withResolvers();
       const call = (name, args) => tools.find(tool => tool.name === name).call(args);
       return {
         id: 'chat-session',
         async interrupt() { stop.resolve({ status: 'interrupted' }); },
         async run(prompt, emit, images) {
+          assert.equal(readOnly, prompt.endsWith('Keep these notes'));
           if (!chat.instructions) {
             assert.deepEqual(chat, {});
             assert.equal(prompt, id ? '按这版发布到看板' : '起草训练场需求');
@@ -45,6 +47,11 @@ const fixture = {
           assert.match(chat.instructions, /QuestBoardForProducer.md/);
           assert.doesNotMatch(prompt, /霜铃|QuestBoardForProducer|180 毫秒|attachment-text/);
           const turn = prompt.split('\n\n').at(-1);
+          if (turn === 'Keep these notes') {
+            const result = await call('write_project_file', { path: 'docs/notes.md', text: turn });
+            assert.equal(JSON.parse(result.text).error, undefined);
+            return { answer: 'Notes saved', status: 'completed' };
+          }
           const answer = '**霜铃** · 180 毫秒。保留音效和手柄操作。\n\n- 图标闪烁\n- 轻微震动\n\n```js\nconst time = 180;\n```\n\n|项目|时间|\n|---|---|\n|弹反|180 ms|';
           emit('delta', '**霜铃**');
           if (turn === '等待中断') return stop.promise;
@@ -79,7 +86,7 @@ await once(server, 'listening');
 const base = 'http://127.0.0.1:' + server.address().port;
 const out = 'test-results/' + (live ? agent + '-' : 'chat-');
 mkdirSync('test-results', { recursive: true });
-let browser, page;
+let browser, page, cleanup;
 try {
   browser = await chromium.launch({ channel: process.env.QB_BROWSER || 'msedge' });
   page = await browser.newPage({ viewport: { width: 1440, height: 930 } });
@@ -115,6 +122,8 @@ try {
   console.log(live ? agent + ' live' : 'Fixture', model, await page.inputValue('#chat-effort'));
   const pure = page.getByRole('switch', { name: '纯净模式' });
   assert.equal(await pure.getAttribute('aria-checked'), 'false');
+  assert.match(await page.innerText('#chat-access'), /主工程可读写.*仅一个对话直接编辑/);
+  assert.equal(await page.isVisible('#chat-commit'), false);
   await shot('home');
   await click('context');
   await page.waitForSelector('#chat-docs details:nth-child(2)');
@@ -135,11 +144,11 @@ try {
   await page.waitForSelector('#chat-attachments img');
   const readFeedback = () => readFileSync(join(cwd, 'Feedback.md'), 'utf8');
   await say(live
-    ? '本轮只讨论。读取工程规范 AGENTS.md、引用的设计文件和上传的 brief.txt，观察附图。请在工程根目录创建 Feedback.md，写明游戏代号、弹反窗口毫秒数、测试批号和图中图形的颜色形状，作为训练场弹反成功的图标方案。请用中文回复这四项，限三句话。'
+    ? '本轮只讨论。读取工程规范 AGENTS.md、引用的设计文件和上传的 brief.txt，观察附图。请用看板的 write_project_file 工具在工程根目录创建 Feedback.md，写明游戏代号、弹反窗口毫秒数、测试批号和图中图形的颜色形状，作为训练场弹反成功的图标方案。请用中文回复这四项，限三句话。'
     : '先只讨论，不建单。根据工程规范和 Design.md，告诉我游戏代号与弹反窗口时长，再建议一种训练场弹反成功的图标反馈。限三句话。', 1);
   if (live) {
     for (const value of [/霜铃/, /180/, /蓝/, /圆/, /NOVA-57/]) assert.match(readFeedback(), value);
-    console.log('Native file, uploaded document, image and project write OK');
+    console.log('File reference, uploaded document, image and project write OK');
   }
   assert.match(read()[0].answer, /霜铃/);
   assert.match(read()[0].answer, /180/);
@@ -154,7 +163,7 @@ try {
   await page.reload();
   await page.waitForSelector('.chat-turn');
   assert.match(await page.innerText('.chat-markdown'), /霜铃/);
-  await say((live ? '在上轮文档末尾追加一行“复核完成”。用看板的 draft_ticket 工具，' : '') +
+  await say((live ? '用看板的 write_project_file 工具在上轮文档末尾追加一行“复核完成”。用看板的 draft_ticket 工具，' : '') +
     '采用刚才的图标方案，沿用原窗口和音效。请整理一条 UI 需求草稿，写明时长和验收标准，先让我看。', 2);
   if (live) {
     assert.match(readFeedback(), /复核完成/);
@@ -261,6 +270,7 @@ try {
     assert.equal(await page.locator('#chat-attachments button').count(), 1);
     assert.equal(await page.isVisible('[data-chat=context]'), false);
     assert.equal(await pure.getAttribute('aria-checked'), 'true');
+    assert.match(await page.innerText('#chat-access'), /主工程可读写.*仅一个对话直接编辑/);
     await click('remove');
     await shot('pure');
     await say('起草训练场需求', 1);
@@ -282,9 +292,62 @@ try {
     console.log('Pure mode drafts, publishing, unsent references, history and refresh OK');
     await page.click('#language');
     await page.waitForSelector('html[lang=en] .chat-welcome');
+    assert.equal(await page.isVisible('#chat-commit'), false);
     await page.setViewportSize({ width: 390, height: 844 });
     await shot('mobile-en');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    const other = store.createProject({ name: 'Second project' }).id;
+    const sync = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.reload();
+    await page.click('[data-do=projects]');
+    await page.click(`[data-do=pick][data-id="${other}"]`);
+    await page.waitForSelector('#chat-access[data-scope=local]');
+    assert.equal(await page.innerText('#chat-access'), 'Separate chat folder');
+    assert.equal(await page.isVisible('#chat-commit'), false);
+
+    const game = repo({ after(fn) { cleanup = fn; } });
+    const config = { ...settings, isolated: true, cwd: game.cwd, engine: 'generic',
+      kind: 'once', paths: ['Source/A.cpp'], ue: false };
+    const next = store.create({ project: other, title: 'Development', description: 'Edit file' });
+    const scheduled = store.control((q, tx) => {
+      q.save(other, config);
+      q.enqueue(next, config, tx.now);
+      return q.current().find(j => j.ticket === next.id);
+    });
+    await sync();
+    await page.waitForSelector('#chat-access[data-scope=project]');
+    await page.fill('#chat-text', 'Keep these notes');
+    store.control((q, tx) => {
+      tx.take(scheduled);
+      q.update(scheduled, 'running', '', tx.now, 'branch');
+    });
+    await sync();
+    await page.waitForSelector('#chat-access[data-scope=docs]');
+    assert.match(await page.innerText('#chat-access'), /Write only to docs\//);
+    assert.equal(await page.isVisible('#chat-commit'), true);
+    assert.match(await page.innerText('#chat-commit'), /Commit manually in Local changes/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    await shot('branch-en');
+    assert.equal(await page.inputValue('#chat-text'), 'Keep these notes');
+    const head = game.git('rev-parse', 'HEAD');
+    await page.click('#chat-send');
+    await page.waitForSelector('.chat-markdown:has-text("Notes saved")');
+    await page.waitForSelector('#wb-badge:visible');
+    assert.equal(await page.innerText('#wb-badge'), '1');
+    assert.equal(game.git('rev-parse', 'HEAD'), head);
+    assert.equal(game.git('status', '--porcelain'), '?? docs/notes.md');
+    await page.click('.chat-steps summary');
+    assert.match(await page.innerText('.chat-steps'), /Write project file · docs\/notes.md/);
+    await page.fill('#chat-text', 'Continue working');
+    store.control((q, tx) => {
+      const current = q.job(scheduled.id);
+      tx.finish(current, 'canceled');
+      q.update(current, 'canceled', '', tx.now);
+    });
+    await sync();
+    await page.waitForSelector('#chat-access[data-scope=project]');
+    assert.equal(await page.inputValue('#chat-text'), 'Continue working');
+    console.log('Project switch, branch permissions and uncommitted local docs changes OK');
     assert.deepEqual(errors, []);
     console.log('Batch publishing, references, suggestions, history, reconnect, cancellation and language OK');
   }
@@ -300,5 +363,6 @@ try {
   server.close();
   await center.close();
   store.close();
+  cleanup?.();
   rmSync(cwd, { recursive: true, force: true });
 }

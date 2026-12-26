@@ -166,6 +166,10 @@ test('shared workspaces, ambiguous engines and non-UE editors still require excl
   assert.ok(conflict({ ...a, channelRoots: 'Tools' }, { ...b, channelRoots: 'Tools/Cache' }));
   const channelRoots = 'Cache/UnrealBuildTool\nCache/UnrealEngine/Intermediate/Build';
   assert.equal(conflict({ ...a, channelRoots }, { ...b, channelRoots }), '');
+  const other = { ...b, project: 2, cwd: 'Another/Game', channelRoots };
+  assert.equal(conflict({ ...a, channelRoots }, other), '');
+  assert.ok(conflict({ ...a, channelRoots: 'Cache' }, other));
+  assert.ok(conflict({ ...a, channelRoots }, { ...other, legacyBuild: true }));
 });
 
 test('UE worktrees reserve separate ports, share one build slot and drain after a limit reduction', async t => {

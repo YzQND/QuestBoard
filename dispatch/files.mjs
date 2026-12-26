@@ -7,12 +7,12 @@ import { commitGit, manifest, refuse, status } from './git.mjs';
 import { asset, key, overlap, scopes } from './resources.mjs';
 import { mainRepo } from './worktrees.mjs';
 
-const maxText = 512 * 1024;
+export const maxText = 512 * 1024;
 const textFile = /\.(txt|md|markdown|c|cpp|cc|h|hpp|cs|ini|cfg|conf|json|uproject|uplugin|usf|ush|hlsl|glsl|xml|csv|tsv|toml|ya?ml|py|js|jsx|ts|tsx|mjs|css|html|lua|gd|sql|rs|go|log)$/i;
 const protectedPath = /(^|\/)(?:\.(?:git[^/]*|svn|hg|codex|agents|questboard|ssh|aws|env|npmrc|pypirc|netrc|gnupg)|id_(?:rsa|ed25519|ecdsa)|[^/]*\.(?:key|pem|pfx|p12))(?=$|\/|\.)/i;
 const digest = x => createHash('sha256').update(x).digest('hex');
 
-function safePath(cwd, path) {
+export function safePath(cwd, path) {
   const normalized = scopes(cwd, [path])[0];
   if (normalized !== path || protectedPath.test(path)) {
     refuse('请选择工程内普通文件，不能访问版本元数据、凭据或链接');
@@ -80,7 +80,7 @@ function editable(git, cwd, path) {
   if (attr !== 'unset' && attr !== 'unspecified') refuse('该文件使用外部过滤器，请使用原编辑器');
 }
 
-function readText(cwd, path) {
+export function readText(cwd, path) {
   const file = join(cwd, path);
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxText) refuse('仅支持 512 KiB 以内的普通文本文件');
@@ -121,11 +121,25 @@ export function saveFile({ cwd, locks, path, text, version }) {
   const git = mainRepo(cwd);
   editable(git, cwd, path);
   writeAllowed(locks, path);
+  if (version === null && git(['ls-files', '-z', '--', path])) refuse('此路径已存在或在版本库中，请先检查');
+  return saveText({ cwd, path, text, version, gitDir: git.dir });
+}
+
+// Run Git outside the chat transaction. The final path, grant and contents
+// are checked together on the host immediately before replacing the file.
+export function checkChatFile({ cwd, path, create }) {
+  const git = mainRepo(cwd);
+  editable(git, cwd, path);
+  if (create && git(['ls-files', '-z', '--', path])) refuse('此路径在版本库中，请先核对本地删除');
+  if (git(['diff', '--cached', '--name-only', '-z', '--', path])) refuse('文件已暂存，请先核对本地变更');
+}
+
+export function saveText({ cwd, path, text, version, gitDir }) {
   if (typeof text !== 'string' || text.includes('\0') || Buffer.byteLength(text) > maxText) refuse('文本无效或超过 512 KiB');
   const file = join(cwd, path);
   if (!lstatSync(dirname(file)).isDirectory()) refuse('请在已有目录下创建文件');
   if (version === null) {
-    if (existsSync(file) || git(['ls-files', '-z', '--', path])) refuse('此路径已存在或在版本库中，请先检查');
+    if (existsSync(file)) refuse('此路径已存在或在版本库中，请先检查');
     writeFileSync(file, text, { flag: 'wx' });
   } else {
     const before = readText(cwd, path);
@@ -134,14 +148,16 @@ export function saveFile({ cwd, locks, path, text, version }) {
     if (source.startsWith('\uFEFF')) text = '\uFEFF' + text;
     if (source.includes('\r\n')) text = text.replace(/\r?\n/g, '\r\n');
     const id = randomUUID();
-    const backup = join(git.dir, 'questboard-edits');
-    if (!existsSync(backup)) mkdirSync(backup);
-    if (!lstatSync(backup).isDirectory()) refuse('备份目录异常');
     const tmp = join(dirname(file), '.qb-' + id + '.tmp');
     writeFileSync(tmp, text, { flag: 'wx', mode: lstatSync(file).mode });
     try {
-      copyFileSync(file, join(backup, id + '.bak'));
-      writeFileSync(join(backup, id + '.json'), JSON.stringify({ path, version, time: Date.now() }), { flag: 'wx' });
+      if (gitDir) {
+        const backup = join(gitDir, 'questboard-edits');
+        if (!existsSync(backup)) mkdirSync(backup);
+        if (!lstatSync(backup).isDirectory()) refuse('备份目录异常');
+        copyFileSync(file, join(backup, id + '.bak'));
+        writeFileSync(join(backup, id + '.json'), JSON.stringify({ path, version, time: Date.now() }), { flag: 'wx' });
+      }
       safePath(cwd, path);
       if (readText(cwd, path).version !== version) refuse('保存期间文件被修改，已取消覆盖');
       renameSync(tmp, file);

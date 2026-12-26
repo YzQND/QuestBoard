@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmdirSync } from 'node:fs';
+import { mkdtempSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -216,6 +216,108 @@ test('overlapping writes wait, unrelated writes proceed, and an explicit whole-p
   await a.phase(2, false);
   a.send();
   await waitFor(() => snapshot().jobs.every(job => job.status === 'review'));
+});
+
+test('a renewed shared file stays with its owner while the editor is released, even without Git', async t => {
+  const { workers: [a, b] } = await fixture(t, 2);
+  a.send(request(['Source/X.cpp'], true));
+  await a.phase(1, false);
+  b.send(request(['Source/X.cpp']));
+  await waitFor(() => b.job().request);
+  a.send(request(['Source/X.cpp']));
+  await a.phase(2, false);
+  assert.deepEqual(b.job().waitingFor, [a.job().ticket]);
+  a.send();
+  await b.phase(1, false);
+  b.send();
+  await waitFor(() => b.job().status === 'review');
+});
+
+test('shared renewals survive read-only replanning, a repeated cycle and operator resume', async t => {
+  const { workers: [a, b], snapshot } = await fixture(t, 2);
+  const both = request(['A.txt', 'B.txt']);
+  a.send(request(['A.txt']));
+  b.send(request(['B.txt']));
+  await Promise.all([a.phase(1, false), b.phase(1, false)]);
+  a.send(both);
+  await waitFor(() => a.job().request);
+  b.send(both);
+  await b.phase(2, true);
+  assert.deepEqual(a.job().waitingFor, [b.job().ticket]);
+  assert.deepEqual(b.job().assetLocks, ['B.txt']);
+  assert.equal(a.turns().length, 2);
+
+  b.send(both);
+  await waitFor(() => b.job().status === 'held');
+  assert.deepEqual(a.job().waitingFor, [b.job().ticket]);
+  await b.act('resume');
+  await b.phase(3, true);
+  assert.deepEqual(b.job().assetLocks, ['B.txt']);
+  b.send(request(['B.txt']));
+  await b.phase(4, false);
+  assert.equal(a.turns().length, 2);
+  b.send();
+  await a.phase(2, false);
+  a.send();
+  await waitFor(() => snapshot().jobs.every(j => j.status === 'review'));
+  assert.ok(snapshot().jobs.every(j => !j.assetLocks.length));
+});
+
+test('a stopped renewal guards its unfinished shared file until explicit scope reduction', async t => {
+  const { workers: [a, b, c] } = await fixture(t, 3);
+  a.send(request(['Source']));
+  b.send(request(['B.txt']));
+  await Promise.all([a.phase(1, false), b.phase(1, false)]);
+  a.send(request(['Source/X.cpp', 'B.txt']));
+  await waitFor(() => a.job().request);
+  await a.act('stop');
+  c.send(request(['Source/X.cpp']));
+  await waitFor(() => c.job().request);
+  assert.deepEqual(c.job().waitingFor, [a.job().ticket]);
+  await a.act('resume');
+  await a.phase(2, true);
+  a.send(request(['Source/Y.cpp']));
+  await Promise.all([a.phase(3, false), c.phase(1, false)]);
+  a.send();
+  b.send();
+  c.send();
+  await waitFor(() => c.job().status === 'review');
+});
+
+test('upgrade preserves explicit shared renewals when a pending request is replaced', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'qb-renew-'));
+  t.after(() => rmSync(cwd, { recursive: true }));
+  const file = join(cwd, 'board.sqlite');
+  const legacy = new Store(file);
+  try {
+    const project = legacy.createProject({ name: 'Game' }).id;
+    const ticket = legacy.create({ project, title: 'A', description: 'A' });
+    legacy.control((q, tx) => {
+      const settings = { cwd, provider: 'stub', model: '', mode: 'hybrid' };
+      q.save(project, settings);
+      q.enqueue(ticket, { ...settings, kind: 'auto', paths: [], ue: false, dynamic: true }, tx.now);
+      const [job] = q.current();
+      tx.take(job);
+      q.update(job, 'running', '', tx.now, 'session');
+      q.db.exec('ALTER TABLE job_phases DROP COLUMN continuing');
+      q.db.prepare('UPDATE job_phases SET request=? WHERE job=?')
+        .run(JSON.stringify({ ...request(['A.txt', 'B.txt']), continuing: ['A.txt'] }), job.id);
+    });
+  } finally { legacy.close(); }
+  const upgraded = new Store(file);
+  try {
+    upgraded.control((q, tx) => {
+      const [job] = q.current();
+      q.update(job, 'held', '', tx.now);
+      const held = () => q.sharedLocks(q.current()).map(lock => lock.path);
+      assert.deepEqual(held(), ['A.txt']);
+      q.update(q.job(job.id), 'running', '', tx.now);
+      q.release(q.job(job.id), tx.now, request([], false, true));
+      assert.deepEqual(held(), ['A.txt']);
+      q.update(q.job(job.id), 'handed', '', tx.now);
+      assert.deepEqual(held(), []);
+    });
+  } finally { upgraded.close(); }
 });
 
 test('invalid resource requests never get a writable session', async t => {

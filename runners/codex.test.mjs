@@ -113,7 +113,7 @@ test('model and effort stay scoped to every phase and turn without changing the 
     const settings = f.sent(method);
     assert.equal(settings.model, selection.model);
     assert.equal(settings.config.model_reasoning_effort, selection.effort);
-    assert.equal(settings.config['features.multi_agent'], false);
+    assert.ok(!Object.hasOwn(settings.config, 'features.multi_agent'));
     const turn = session.run('phase', f.emit);
     const params = f.sent('turn/start');
     assert.equal(params.model, selection.model);
@@ -245,13 +245,44 @@ test('only the isolated lab has fixed instructions; production offers task reade
   const g = fixture({ 'thread/start': { ...result, sandbox: { type: 'readOnly' } } });
   await (await g.create(true, [reader])).open();
   assert.ok(g.sent('thread/start').developerInstructions);
+  assert.equal(g.sent('thread/start').config['features.multi_agent'], false);
   assert.equal(g.sent('thread/start').dynamicTools, undefined);
   assert.equal(g.callTool, undefined);
 });
 
-const chatResult = { ...result, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' };
+const chatResult = { ...result, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review',
+  sandbox: { type: 'workspaceWrite', networkAccess: true } };
 
-test('both Codex chat modes use native auto review and workspace writes on start and resume', async () => {
+test('protected Codex chats retain native agents and network while routing edits through the project tool', async () => {
+  const read = { ...result, sandbox: { type: 'readOnly', networkAccess: false } };
+  const writer = { name: 'write_project_file', description: 'Save document', inputSchema: { type: 'object' },
+    call: ({ path }) => ({ text: path }) };
+  for (const chat of [{}, { instructions: 'Discuss design' }]) {
+    const f = fixture({ 'thread/start': read, 'thread/resume': read });
+    const driver = await f.create(false, [writer], { chat });
+    const first = await driver.open({ readOnly: true });
+    const session = await driver.resume({ id: first.id, readOnly: true });
+    for (const params of [f.sent('thread/start'), f.sent('thread/resume')]) {
+      assert.equal(params.sandbox, 'read-only');
+      assert.equal(params.approvalPolicy, 'never');
+      assert.ok(!Object.hasOwn(params.config, 'features.multi_agent'));
+      assert.equal(params.config['sandbox_workspace_write.writable_roots'], undefined);
+      assert.equal(params.developerInstructions, chat.instructions);
+    }
+    assert.equal(f.sent('thread/start').dynamicTools[0].name, writer.name);
+    const turn = session.run('save notes', f.emit);
+    assert.deepEqual(f.sent('turn/start').sandboxPolicy, { type: 'readOnly', networkAccess: true });
+    f.notify('turn/started', { turn: { id: 't' } });
+    const reply = await f.callTool({ threadId: 'test', turnId: 't', tool: writer.name, callId: 'save',
+      arguments: { path: 'docs/test.md' } });
+    assert.deepEqual(reply, { success: true, contentItems: [{ type: 'inputText', text: 'docs/test.md' }] });
+    f.notify('turn/completed', { turn: { id: 't', status: 'completed' } });
+    await turn;
+    await driver.close();
+  }
+});
+
+test('writable Codex chats use native auto review, network and workspace writes on start and resume', async () => {
   for (const chat of [{}, { instructions: 'Design only' }]) {
     const f = fixture({ 'thread/start': chatResult, 'thread/resume': chatResult });
     const tools = [{ name: 'create_ticket', description: 'Publish', inputSchema: { type: 'object' } }];
@@ -262,6 +293,8 @@ test('both Codex chat modes use native auto review and workspace writes on start
       assert.equal(params.sandbox, 'workspace-write');
       assert.equal(params.approvalPolicy, 'on-request');
       assert.equal(params.approvalsReviewer, 'auto_review');
+      assert.ok(!Object.hasOwn(params.config, 'features.multi_agent'));
+      assert.equal(params.config['sandbox_workspace_write.network_access'], true);
       assert.deepEqual(params.runtimeWorkspaceRoots, [cwd]);
       assert.deepEqual(params.config['sandbox_workspace_write.writable_roots'], []);
       assert.equal(params.developerInstructions, chat.instructions);
@@ -276,6 +309,28 @@ test('both Codex chat modes use native auto review and workspace writes on start
     f.notify('turn/completed', { turn: { id: 't', status: 'completed' } });
     await turn;
     assert.deepEqual(f.events, [{ kind: 'delta', text: 'visible' }]);
+    await driver.close();
+  }
+});
+
+test('a resumed chat adopts the current write scope and explicit project network setting', async () => {
+  const protectedChat = { ...result, sandbox: { type: 'readOnly', networkAccess: false } };
+  const offline = { ...chatResult, sandbox: result.sandbox };
+  let id;
+  for (const [readOnly, response] of [[false, chatResult], [true, protectedChat], [false, offline]]) {
+    const method = id ? 'thread/resume' : 'thread/start';
+    const f = fixture({ [method]: response });
+    const driver = await f.create(false, [], { chat: {} });
+    const session = id ? await driver.resume({ id, readOnly, permissions: { network: false } }) : await driver.open();
+    id = session.id;
+    const params = f.sent(method);
+    assert.equal(params.sandbox, readOnly ? 'read-only' : 'workspace-write');
+    assert.equal(params.approvalPolicy, readOnly ? 'never' : 'on-request');
+    if (!readOnly) assert.equal(params.config['sandbox_workspace_write.network_access'], response.sandbox.networkAccess);
+    const turn = session.run('continue', f.emit);
+    assert.equal(f.sent('turn/start').sandboxPolicy, undefined);
+    f.notify('turn/completed', { turn: { id: 't', status: 'completed' } });
+    await turn;
     await driver.close();
   }
 });
@@ -474,7 +529,7 @@ test('public stream, image input, same-turn controls and resume use the authoriz
   await assert.rejects(driver.resume({ id: '', cwd }), paused);
   assert.ok(!f.sent('thread/start'));
   const session = await driver.open({ cwd, save: true });
-  assert.equal(f.sent('thread/start').config['features.multi_agent'], false);
+  assert.ok(!Object.hasOwn(f.sent('thread/start').config, 'features.multi_agent'));
   assert.equal(f.sent('thread/start').sandbox, 'workspace-write');
   assert.equal(f.sent('thread/start').ephemeral, false);
   await assert.rejects(session.run('bad', f.emit, ['https://example.invalid']), /图片/);

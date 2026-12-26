@@ -164,8 +164,12 @@
 #chat-send { border-radius: 50%; width: 35px; height: 35px }
 #chat-send.stopping { background: var(--ink) }
 #chat-send:disabled { background: #ececf3; color: var(--sub); cursor: default; box-shadow: none }
-.chat-footnote { color: var(--sub); padding: 10px 9px 0; font-size: 12px; gap: 6px }
-#chat-root { margin-right: 10px; max-width: 42% }
+.chat-footnote { color: var(--sub); padding: 10px 9px 0; font-size: 12px; flex-wrap: wrap; gap: 4px 14px }
+.chat-folder, .chat-permission { display: inline-flex; align-items: center; gap: 6px }
+.chat-folder { max-width: 26% }
+.chat-folder svg { flex-shrink: 0 }
+.chat-shortcut { margin-left: auto }
+#chat-access[data-scope=docs] { color: #91560f; font-weight: 600 }
 #chat-warning, .chat-error { padding: 8px 10px; font-size: 13px; color: #b0463d }
 #chat-picker {
   position: absolute;
@@ -189,6 +193,7 @@
 }
 @media (max-width: 935px) {
   .top .control span { display: none }
+  .chat-shortcut { display: none }
   .chat-selects select { max-width: 135px }
 }
 @media (max-width: 800px) {
@@ -210,7 +215,7 @@
   .chat-composer { padding: 10px 10px 7px }
   .chat-bottom { padding-bottom: 8px }
   #chat-title { font-size: 14px }
-  #chat-count, [data-chat=context] [data-help], .chat-footnote span:last-child { display: none }
+  #chat-count, [data-chat=context] [data-help] { display: none }
   #chat-log { padding-top: 14px }
   .chat-human p { max-width: 94% }
   .chat-welcome button { padding: 0 10px }

@@ -109,7 +109,7 @@ export function createServer(store, center = null, profile) {
     send(res, MIME.webp, await thumbnails.get(id));
   }
 
-  const chat = center?.providers && !profile?.demo ? new Chat(store, center.providers) : null;
+  const chat = center?.providers && !profile?.demo ? new Chat(store, center.providers, () => center.wake()) : null;
   const server = httpServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
@@ -159,6 +159,8 @@ export function createServer(store, center = null, profile) {
             if (action === 'stream') return chat.stream(body, res);
             return json(res, await chat.command(action, body));
           }
+          if (path.startsWith('/api/center/jobs/') && !Number.isSafeInteger(body.controlRevision))
+            fail(400, '请刷新控制中心后再操作');
           return json(res, await center.command(path, body));
         }
         if (req.method === 'GET') {
@@ -202,6 +204,8 @@ export function createServer(store, center = null, profile) {
         }
         if (path === '/api/tickets') return json(res, store.create(body));
         if (path === '/api/claim-next') return json(res, store.claimNext(body));
+        if (['accept', 'reopen'].includes(ticket?.[2]) && !Number.isSafeInteger(body.revision))
+          fail(400, '验收或退回需要需求版本号');
         if (ticket?.[2]) return json(res, store.action(Number(ticket[1]), ticket[2], body));
       } else {
         fail(405, '不支持的请求方法');

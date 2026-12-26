@@ -28,7 +28,13 @@ export class LocalChanges {
     clearTimeout(e.expiry);
     e.expiry = setTimeout(() => this.forget(cwd), 20000);
     e.expiry.unref();
-    if (e.pending) return e.pending;
+    if (e.pending) {
+      // A forced refresh can arrive after Git has already read the old index.
+      // Waiters share the next scan instead of starting competing Git processes.
+      if (!force && !e.invalid) return e.pending;
+      e.invalid = true;
+      return e.pending.then(() => this.scan(cwd, false));
+    }
     if (!force && e.value && !e.invalid && Date.now() - e.time < (e.watcher ? 30000 : 3500)) return e.value;
     e.invalid = false;
     e.value = null;

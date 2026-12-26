@@ -190,7 +190,7 @@ function checkHistory(git, baseline, head, paths) {
 // The controller checks path ownership and keeps the grant until this returns.
 // Prepare the tree from HEAD alone. Mirror only the selected entries into a
 // locked copy of the real index, preserving all unrelated staged content.
-export function commitGit(cwd, baseline, files, message, { origin, confirm } = {}) {
+export function commitGit(cwd, baseline, files, message, { origin, confirm, freeze } = {}) {
   const git = repository(cwd, origin);
   const index = join(git.dir, 'index'), lock = index + '.lock';
   const scratch = index + '.qb-' + randomUUID();
@@ -237,7 +237,9 @@ export function commitGit(cwd, baseline, files, message, { origin, confirm } = {
     const id = git(['commit-tree', tree, '-p', head, '-F', '-'], message.trim() + '\n').trim();
     if (!hash.test(id)) refuse('无法确认 Git 提交号');
     git(['reset', '-q', id, ...list], input, lock);
-    git(['update-ref', '-m', 'QuestBoard commit', 'HEAD', id, head]);
+    // One ref update records the host's per-turn receipt alongside the new HEAD.
+    const note = freeze ? ['--create-reflog', '-m', 'QuestBoard freeze ' + freeze] : ['-m', 'QuestBoard commit'];
+    git(['update-ref', ...note, 'HEAD', id, head]);
     published = id;
     renameSync(lock, index);
     return id;

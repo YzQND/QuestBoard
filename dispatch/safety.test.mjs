@@ -110,7 +110,10 @@ test('local control rejects cross-origin requests and stale authorization', asyn
   assert.equal(result.jobs[0].status, 'queued');
   assert.ok(!('session' in result.jobs[0]));
   assert.equal((await post('/settings', settings)).status, 409);
-  assert.equal((await post('/jobs/1/cancel')).status, 200);
+  const { controlRevision } = result.jobs[0];
+  assert.equal((await post('/jobs/1/cancel')).status, 400);
+  assert.equal((await post('/jobs/1/cancel', { controlRevision: controlRevision - 1 })).status, 409);
+  assert.equal((await post('/jobs/1/cancel', { controlRevision })).status, 200);
   assert.ok(store.action(ticket.id, 'claim', { actor: 'manual' }).token);
 });
 

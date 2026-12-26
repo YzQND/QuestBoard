@@ -35,7 +35,7 @@ npm start
 1. `create({ cwd, model, effort, tools, fetched })` 创建独立驱动，返回 `{ open, close }`。每轮重新绑定工具和权限。驱动负责平台认证、用量检查和协议转换。
 2. `open({ cwd, save, title, readOnly, permissions })` 返回 `{ id, run }`。会话 `id` 是不含凭据的非空字符串。使用传入的 `cwd`，它可能是独立工作区。将 `readOnly`、`permissions.network` 和 `permissions.writableRoots` 对应到本轮平台授权。标题仅供显示。
 3. 在 `run(prompt, emit)` 中把提示词和本轮工具交给 Agent。通过 `emit('start', text)` 报告开始，还可发送 `status`、`tool`、`message`、`error`。事件和驱动的 `info` 会展示给用户，勿记录密钥、原始协议或私有会话内容。
-4. 从列表按名称取工具，核对会话、轮次和 `inputSchema` 后调用 `await tool.call(args)`，返回 `{ text, image? }`。每轮先用 `questboard_read({})` 读取当前工单和 `grant`。`fetched()` 表示本轮是否已读取工单，用它检查原生工具的授权请求，还要核对请求所属会话和操作范围。工单已由调度中心领取，不要重复接单。
+4. 从列表按名称取工具，核对会话、轮次和 `inputSchema` 后调用 `await tool.call(args)`，返回 `{ text, image? }`。每轮先用 `questboard_read({})` 读取当前工单和 `grant`。`fetched()` 表示本轮是否已读取工单。平台发起审批时，核对请求所属会话和本轮授权范围。工单已由调度中心领取，不要重复接单。
 5. 完成时返回 `{ status: 'completed', answer: JSON.stringify(payload) }`。中断时返回 `{ status: 'interrupted' }`。以下各行是独立的 `payload` 示例，`result` 和 `verification` 均须如实填写。只有动态分派才能在停止当前阶段写入后请求下一阶段资源。
 
 ```jsonl
@@ -98,7 +98,7 @@ Select the provider in **Dispatch** on a test ticket, specify its resource scope
 1. `create({ cwd, model, effort, tools, fetched })` returns an independent driver with `{ open, close }`. Rebind tools and grants on every turn. Handle authentication, usage checks and protocol translation inside the adapter.
 2. `open({ cwd, save, title, readOnly, permissions })` returns `{ id, run }`. Use a non-empty string session ID free of credentials. Use the supplied `cwd`, which may be an isolated workspace. Map `readOnly`, `permissions.network` and `permissions.writableRoots` to the provider’s permissions for this turn. Treat the title as display data.
 3. In `run(prompt, emit)`, pass the prompt and current tools to the agent. Call `emit('start', text)` on start. Other events are `status`, `tool`, `message` and `error`. Users can see events and driver `info`. Keep secrets, raw protocol data and private conversations out of them.
-4. Resolve tools by name from the supplied list. Check the active session, turn and `inputSchema`, then call `await tool.call(args)` to get `{ text, image? }`. Start each turn with `questboard_read({})` for the current ticket and `grant`. `fetched()` tells you whether that read occurred this turn. Check it along with the session and operation scope before approving native tool requests. Agent Center handles claims and submissions.
+4. Resolve tools by name from the supplied list. Check the active session, turn and `inputSchema`, then call `await tool.call(args)` to get `{ text, image? }`. Start each turn with `questboard_read({})` for the current ticket and `grant`. `fetched()` tells you whether that read occurred this turn. When the provider requests approval, check the session and the current grant. Agent Center handles claims and submissions.
 5. Return `{ status: 'completed', answer: JSON.stringify(payload) }` or `{ status: 'interrupted' }`. Each line below is one possible `payload`. Give accurate, non-empty results and verification. Only dynamic jobs may request resources, after all writes for the current phase have stopped.
 
 ```jsonl

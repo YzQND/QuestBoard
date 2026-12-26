@@ -43,7 +43,7 @@ export function projectFolder(store, project) {
   const name = store.projects().find(p => p.id === project)?.name;
   ensure(name, '找不到项目', 404);
   if (cwd) ensure(workspace(cwd) === cwd, '工程目录已变化，请检查执行设置');
-  return { project, name, cwd };
+  return { project, name, cwd, isolated: !!settings?.isolated };
 }
 
 export function agentFile(cwd) {
@@ -54,7 +54,8 @@ export function agentFile(cwd) {
 
 export function context(store, project) {
   const folder = projectFolder(store, project);
-  return { ...folder, auto: [handbook, agentFile(folder.cwd)].filter(Boolean), paths: store.chats.paths(project) };
+  const access = !folder.cwd ? 'local' : store.control(q => q.versions.hasBranch(project)) ? 'docs' : 'project';
+  return { ...folder, access, auto: [handbook, agentFile(folder.cwd)].filter(Boolean), paths: store.chats.paths(project) };
 }
 
 export function documents(ctx) {
@@ -63,9 +64,15 @@ export function documents(ctx) {
   }));
 }
 
-export function instructions(ctx) {
+export function instructions(ctx, protectedMain) {
   return [
-    'Help the producer discuss designs for ' + ctx.name + '. Read project files and write documents as requested. Leave implementation and dispatch to the producer’s separate workflow.',
+    'Help the producer discuss designs for ' + ctx.name + '. Leave Git commits and dispatch to the producer.',
+    !ctx.cwd ? 'Read and write requested documents in the chat folder.' :
+      'Use native tools to explore the main project at ' + ctx.cwd + '. ' +
+      (protectedMain ? 'For project edits use read_project_file and write_project_file with project-relative paths. ' +
+        'While branches are active only docs/ is writable. Never edit the checkout from shell commands or save project files in scratch.' :
+        'Native project edits are available this turn. Leave changes uncommitted for producer review.'),
+    'Keep any subagents within this turn’s permissions and finish their work before replying.',
     'Use the board tools for tickets. Check for overlap, use draft_ticket to preview or revise, and call create_ticket only on an explicit request to publish. Omit tickets to publish the latest draft unchanged. Report only returned IDs.',
     'Optional publishing guide: ' + guide,
   ].join('\n');

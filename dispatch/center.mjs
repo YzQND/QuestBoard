@@ -1,6 +1,6 @@
 import { Workshop } from './workshop.mjs';
 import { assetWait } from './versions.mjs';
-import { breakCycle, dependencies, desired, waiting } from './scheduling.mjs';
+import { breakCycle, dependencies, desired, resourceState, waiting } from './scheduling.mjs';
 import { work } from './worker.mjs';
 import { area } from './worktrees.mjs';
 import { storedPath, runtimePath } from './paths.mjs';
@@ -22,17 +22,10 @@ const clean = (value, length = 4000) => {
 };
 const safe = error => error.safe || error.status === 400 ? error.message : '执行器连接异常，请检查执行环境';
 const redact = value => String(value).replace(/\b(?:sk-[\w-]{12,}|Bearer\s+\S+|[0-9a-f]{48})\b/gi, '[已隐藏]');
-const live = j => j.status !== 'queued' && !j.request;
 
 function resources(q, stopped) {
-  const manual = q.manual();
-  const jobs = q.current();
-  const occupying = jobs.filter(live).concat(manual.filter(j => j.cwd));
-  const lane = q.versions.lane();
-  const capacity = q.capacity(jobs, manual);
-  return { manual, jobs, occupying, lane, ...capacity,
-    editors: occupying.filter(j => j.ue && legacyChannel(j)).length,
-    dependencies: dependencies(q, jobs, capacity.slots), locks: q.versions.allLocks(), writing: q.fileWrites, stopped };
+  const state = resourceState(q, stopped);
+  return { ...state, lane: q.versions.lane(), dependencies: dependencies(q, state.jobs, state.slots) };
 }
 
 function revalidate(job) {
@@ -152,38 +145,42 @@ export class Center {
           const { session, cwd, channelRoots, slotOwner, ...visible } = job;
           const provider = this.providers.get(job.provider);
           const runner = this.runners.get(job.id);
+          const interactive = !runner?.pending && !runner?.finalizing;
           const canSync = !!provider?.resume && this.workshop.canSync(q, job);
           const syncConflicts = canSync && q.gitState(job.id)?.syncConflict?.paths || [];
           const pending = job.request || job.status === 'queued' ? waiting(job, state) : null;
+          const invalid = state.dependencies.get(job.id)?.filter(id => job.dependsOn.includes(id))
+            .map(id => q.versions.invalidPrerequisite(id)).find(Boolean);
           return {
             waitingFor: pending?.waitingFor ?? [],
             assetLocks: state.locks.filter(l => l.ticket === job.ticket || l.ticket === job.repairOf).map(l => l.path),
-            ...visible, reason: pending ? pending.reason || this.platformWait(job.provider) ||
+            ...visible, reason: pending ? invalid || pending.reason || this.platformWait(job.provider) ||
               (job.request ? this.paused ? '调度暂停，资源申请已保存' : '正在分配资源' : '') : job.reason,
             link: session && provider?.link ? provider.link(session) : '',
-            canSteer: provider?.steer !== false && job.status === 'running' && !runner?.finalizing && !!runner?.session?.steer,
-            canStop: job.status === 'running' && (!!job.request || (provider?.interrupt !== false && !runner?.finalizing && !!runner?.session?.interrupt)),
+            canSteer: provider?.steer !== false && job.status === 'running' && interactive && !!runner?.session?.steer,
+            canStop: job.status === 'running' && (!!job.request || (provider?.interrupt !== false && interactive && !!runner?.session?.interrupt)),
             canResume: job.status === 'held' && !!provider?.resume && !!session,
             canSync, syncConflicts, canResolve: !!syncConflicts.length && !job.paths.length,
           };
         });
       return {
         project, settings, projectPath: storedPath(settings.cwd), jobs, paused: this.paused, reason: this.reason,
-        retention: q.versions.retention(project),
+        uncertainWrites: q.uncertainWrites(project), retention: q.versions.retention(project),
         autoIntegration: !!settings.isolated && this.workshop.automatic(settings.cwd),
         defaultProvider: this.defaultProvider,
         providers: this.platforms().providers.map(p => ({ ...p, paused: this.stopped.get(p.id) || '' })),
         active: state.active, limit: state.limit, ueCapacity: state.ueLimit,
         physical: state.physical, laneTicket: state.lane?.ticket ?? null,
         buildTicket: state.jobs.find(j => j.building)?.ticket ?? null,
-        assetLocks: state.locks.filter(l => l.project === project),
+        assetLocks: state.locks.filter(l => l.project === project && !l.cwd),
         prerequisites: settings.isolated ? q.versions.prerequisites(project) : [],
         agentSlots: slots.map(slot => this.workshop.building === slot.job
           ? { ...slot, stage: 'building' } : slot),
         ueLimit: legacyChannel(settings) ? state.ueLimit : 1,
         ueActive: [state.lane, ...state.occupying.filter(j => j.ue)]
           .filter(item => item && sameChannel({ project, ...settings }, item)).length,
-        manual: state.manual.filter(j => j.project === project).map(({id,title,agent}) => ({id,title,agent})),
+        manual: state.manual.filter(j => j.project === project).map(({ id, title, agent, revision, leaseUntil }) =>
+          ({ id, title, agent, ...(leaseUntil === null && { expired: true, revision }) })),
         available: q.available(project, settings, this.providers),
       };
     });
@@ -200,6 +197,11 @@ export class Center {
       return setupProject(this.store, body, this.defaultProvider);
     }
     const { project } = body;
+    if (path === '/api/center/release-expired') {
+      this.store.releaseExpired(body);
+      this.pump();
+      return { ok: true };
+    }
     if (path === '/api/center/retention') {
       this.store.control((q, tx) => {
         ensure(tx.project(project) === project, '项目编号无效', 400);
@@ -220,8 +222,10 @@ export class Center {
     }
     if (path.startsWith('/api/center/work/')) return this.workshop.command(path, body);
     const handoff = path.match(/^\/api\/center\/jobs\/([1-9]\d*)\/handoff$/);
+    let { controlRevision } = body;
     if (handoff) {
       const held = this.store.control(q => q.job(Number(handoff[1])));
+      controlRevision ??= held.controlRevision;
       if (held.status === 'held' && held.project === project && held.mcpPort)
         ensure(await portFree(held.mcpPort), 'UE MCP 端口仍在使用，请先关闭对应编辑器');
     }
@@ -345,6 +349,13 @@ export class Center {
         case '/api/center/pause':
           this.pause('已手动暂停派发，运行中的任务不受影响');
           break;
+        case '/api/center/release-write': {
+          ensure(Number.isSafeInteger(body.id) && body.confirmed === true, '请确认原写入进程已停止', 400);
+          const released = q.db.prepare('DELETE FROM external_writes WHERE project=? AND id=? AND uncertain=1')
+            .run(project, body.id);
+          ensure(released.changes, '写入状态已变化，请刷新');
+          break;
+        }
         case '/api/center/start':
           this.stopped.clear();
           this.paused = false;
@@ -355,6 +366,8 @@ export class Center {
           ensure(match, '找不到操作', 404);
           const job = q.job(Number(match[1]));
           ensure(job.project === project, '任务不属于当前项目', 403);
+          // A resume can reuse the same job, session and phase. Lease renewals and comments are unrelated.
+          ensure(controlRevision === undefined || job.controlRevision === controlRevision, '任务状态已变化，请刷新');
           return this.action(q, tx, job, match[2], clean(body.text ?? ''), body.updatedAt);
         }
       }
@@ -410,7 +423,9 @@ export class Center {
       if (text) q.log(job.id, 'steer', redact(text), tx.now);
       return { launch: { ...q.job(job.id), manualSync, resolveSync }, text };
     } else if (action === 'stop' && job.request) {
-      q.update(job, 'held', job.isolated ? '已撤回申请，已修改的资产仍保留' : '已撤回申请，当前未占用资源', tx.now);
+      const reason = job.isolated ? '已撤回申请，已修改的资产仍保留'
+        : q.gitState(job.id)?.pending?.length || job.continuing?.length ? '已撤回申请，未交付的共享文件仍保留' : '已撤回申请，当前未占用资源';
+      q.update(job, 'held', reason, tx.now);
     } else {
       const runner = this.runners.get(job.id);
       ensure(job.status === 'running' && runner?.session && !runner.pending && !runner.finalizing, '当前没有可介入的轮次');
@@ -431,12 +446,16 @@ export class Center {
         await runner.session.interrupt();
       } else {
         await runner.session.steer(text);
-        this.write(runner.job.id, 'steer', text);
+        this.write(runner, 'steer', text);
       }
     } catch (error) {
-      if (error.pause) this.pauseProvider(runner.job.provider, safe(error));
+      if (error.pause && this.currentRunner(runner)) this.pauseProvider(runner.job.provider, safe(error));
       ensure(false, error.safe ? error.message : '介入请求未确认，请刷新执行记录');
     } finally { runner.pending = false; }
+  }
+
+  wake() {
+    try { this.pump(); } catch { this.pause('队列异常，已暂停派发'); }
   }
 
   pump() {
@@ -513,12 +532,19 @@ export class Center {
     runner.done = this.execute(runner, text).catch(() => {
       this.pause('任务状态保存失败，暂停派发并保留占用，请检查数据库');
     }).finally(() => {
-      this.runners.delete(job.id);
-      try { this.pump(); } catch { this.pause('队列异常，已暂停派发'); }
+      // A held job may already have resumed in a new runner under the same id.
+      if (this.runners.get(job.id) === runner) this.runners.delete(job.id);
+      this.wake();
     });
   }
 
-  write(id, kind, text) {
+  currentRunner(runner) {
+    return !runner.finalizing && this.runners.get(runner.job.id) === runner;
+  }
+
+  write(runner, kind, text) {
+    if (!this.currentRunner(runner)) return;
+    const { id } = runner.job;
     text = redact(text);
     const summary = kind === 'message' && parseAnswer(text);
     if (summary?.status === 'resources') return;
@@ -598,8 +624,8 @@ export class Center {
         }
         ensure(!this.closing && !this.paused, '服务已停止或暂停');
       }
-      const log = value => this.write(job.id, 'tool', value);
-      const { prompt, tools, fetched } = brief(this.store, job, text, log, access, () => !runner.finalizing);
+      const log = value => this.write(runner, 'tool', value);
+      const { prompt, tools, fetched } = brief(this.store, job, text, log, access, () => this.currentRunner(runner));
       enabled();
       inAdapter = true;
       const driver = runner.driver = await provider.create({ cwd, model: job.model, effort: job.effort,
@@ -649,10 +675,10 @@ export class Center {
       const timeout = new Promise((_, reject) => { runner.abort = reject; });
       inAdapter = true;
       const execution = session.run(prompt, (kind, value) => {
-        if (['message','start','tool','status','error'].includes(kind)) this.write(job.id, kind, value);
+        if (['message','start','tool','status','error'].includes(kind)) this.write(runner, kind, value);
       });
       // Scheduler/storage faults affect shared state, adapter failures do not.
-      try { this.pump(); } catch { this.pause('队列异常，已暂停派发'); }
+      this.wake();
       const response = await Promise.race([execution, timeout]);
       if (runner.interrupted || response.status === 'interrupted') {
         reason = '执行已中断，资源仍保留';

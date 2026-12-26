@@ -144,6 +144,12 @@ try {
   await page.locator('#panel .ac-alert').filter({ hasText: '主工程编译尚未通过' }).waitFor();
   assert.equal(await page.locator('#panel [data-do=accept]').count(), 0);
   await page.locator('#panel [data-do=ac-work]').filter({ hasText: '查看并重试主工程编译' }).click();
+  store.control(q => q.finishWrite(q.holdWrite(project, 'build', failed.job, game.cwd), true));
+  await page.locator('[data-do=wb-retry-build]:disabled').waitFor();
+  await click('ac-release-write');
+  await send();
+  await page.locator('[data-do=wb-retry-build]:enabled').waitFor();
+  assert.deepEqual(center.snapshot(project).uncertainWrites, []);
   game.write('build-ready', 'ok', game.dir);
   await click('wb-retry-build');
   await page.locator('#panel').getByText(/不会重复合入/).waitFor();
@@ -310,6 +316,10 @@ try {
   // A save refresh must stay in Source instead of resetting to the root.
   await page.waitForSelector('[data-do=wb-open][data-path="Source/跟随参数.md"]');
   game.write('Source/staged.cpp', 'external\n');
+  await tab('changes');
+  await change('Source/staged.cpp').waitFor();
+  assert.ok(await change('Source/staged.cpp').isEnabled());
+  await tab('tree');
   game.git('add', '--', 'Source/staged.cpp');
   await tab('changes');
   await change('Source/staged.cpp').waitFor();
